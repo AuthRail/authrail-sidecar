@@ -15,16 +15,19 @@ import (
 // installation. Stop/remove retain volumes, credentials and Runtime history.
 func Installation(ctx context.Context, args []string, output io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("use installation run|status|start|stop|remove --directory <private directory>")
+		return errors.New("use installation run|configure|replace-credential|upgrade|rollback|status|start|stop|remove --directory <private directory>")
 	}
 	action := args[0]
-	if action != "run" && action != "status" && action != "start" && action != "stop" && action != "remove" {
-		return errors.New("use installation run (native), status, start, stop or remove (Docker)")
+	if action != "run" && action != "configure" && action != "replace-credential" && action != "upgrade" && action != "rollback" && action != "status" && action != "start" && action != "stop" && action != "remove" {
+		return errors.New("use installation replace-credential, run or configure (native), upgrade, rollback, status, start, stop or remove (Docker)")
 	}
 	flags := flag.NewFlagSet("installation "+action, flag.ContinueOnError)
 	flags.SetOutput(output)
 	directory := flags.String("directory", "", "private application configuration directory")
 	listen := flags.String("listen", "127.0.0.1:7078", "private native sidecar listener")
+	noBrowser := flags.Bool("no-browser", false, "print the credential replacement confirmation address without opening a browser")
+	applicationPaused := flags.Bool("application-paused", false, "acknowledge that the protected application is paused before a Docker version transition")
+	optionFlags := addNativeFlags(flags)
 	if err := flags.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -33,6 +36,27 @@ func Installation(ctx context.Context, args []string, output io.Writer) error {
 	}
 	if *directory == "" || flags.NArg() != 0 {
 		return errors.New("supply the installation's --directory")
+	}
+	if action == "configure" {
+		listenerSet := false
+		flags.Visit(func(option *flag.Flag) {
+			if option.Name == "listen" {
+				listenerSet = true
+			}
+		})
+		if listenerSet {
+			return errors.New("set the native listener with installation run --listen; it is not a persisted operational option")
+		}
+	}
+	var options map[string]string
+	if action == "run" || action == "configure" {
+		var err error
+		options, err = nativeInputs(os.Environ(), optionFlags)
+		if err != nil {
+			return err
+		}
+	} else if len(optionFlags) != 0 {
+		return errors.New("native options are supported only by installation run or configure")
 	}
 	if _, err := os.Lstat(*directory); err != nil {
 		return errors.New("the private application directory does not exist")
@@ -62,7 +86,43 @@ func Installation(ctx context.Context, args []string, output io.Writer) error {
 	}
 	if action == "run" {
 		return runNative(ctx, *directory, saved.APIURL, *listen, connection{OrganisationID: saved.OrganisationID,
-			DeploymentID: saved.DeploymentID, TrustedPins: saved.TrustedPins}, output)
+			DeploymentID: saved.DeploymentID, TrustedPins: saved.TrustedPins}, options, output)
+	}
+	owned, err := installationLock(*directory)
+	if err != nil {
+		return err
+	}
+	defer owned.Close()
+	if action != "upgrade" && action != "rollback" {
+		if err := checkDockerTransitionStart(*directory); err != nil {
+			return err
+		}
+	}
+	if action == "replace-credential" {
+		return replaceCredential(ctx, *directory, saved.APIURL, connection{OrganisationID: saved.OrganisationID, DeploymentID: saved.DeploymentID, TrustedPins: saved.TrustedPins}, *noBrowser, output)
+	}
+	if action == "configure" {
+		root, err := privateRoot(*directory)
+		if err != nil {
+			return err
+		}
+		_, keyErr := readPrivate(root, "executor-private.pem")
+		root.Close()
+		if keyErr != nil {
+			return errors.New("restore the application's retained private key before configuring its native installation")
+		}
+		key, err := prepareKey(*directory)
+		if err != nil {
+			return err
+		}
+		if _, err := prepareNativeOptions(*directory, key, options, true); err != nil {
+			return err
+		}
+		if err := bindRuntime(*directory, "native"); err != nil {
+			return err
+		}
+		fmt.Fprintln(output, "Native options saved privately. Stop the foreground sidecar and use installation run to load them. State and deployment credentials were retained.")
+		return nil
 	}
 	installation, err := dockerFor(*directory, saved.APIURL, connection{
 		OrganisationID: saved.OrganisationID, DeploymentID: saved.DeploymentID, TrustedPins: saved.TrustedPins,
@@ -72,8 +132,11 @@ func Installation(ctx context.Context, args []string, output io.Writer) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
+	if action == "upgrade" || action == "rollback" {
+		return installation.changeVersion(ctx, action, *applicationPaused, output)
+	}
 	if action == "start" {
-		return installation.start(ctx, output)
+		return installation.startOwned(ctx, output)
 	}
 	container, err := installation.inspect(ctx)
 	if err != nil {

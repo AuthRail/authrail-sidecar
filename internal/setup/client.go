@@ -25,18 +25,21 @@ type client struct {
 }
 
 type grant struct {
-	AccessToken    string    `json:"accessToken"`
-	OrganisationID string    `json:"organisationId"`
-	DeploymentID   string    `json:"deploymentId"`
-	ExpiresAt      time.Time `json:"expiresAt"`
+	AccessToken    string             `json:"accessToken"`
+	OrganisationID string             `json:"organisationId"`
+	DeploymentID   string             `json:"deploymentId"`
+	ExpiresAt      time.Time          `json:"expiresAt"`
+	Purpose        string             `json:"purpose"`
+	Replacement    *replacementIntent `json:"replacement,omitempty"`
 }
 
 type connection struct {
-	OrganisationID string       `json:"organisationId"`
-	DeploymentID   string       `json:"deploymentId"`
-	TrustedPins    []string     `json:"trustedKeyFingerprints"`
-	Integration    *integration `json:"integration"`
-	ExecutorKeys   []struct {
+	OrganisationID    string              `json:"organisationId"`
+	DeploymentID      string              `json:"deploymentId"`
+	TrustedPins       []string            `json:"trustedKeyFingerprints"`
+	Integration       *integration        `json:"integration"`
+	CurrentCredential *credentialMetadata `json:"currentCredential"`
+	ExecutorKeys      []struct {
 		SHA256 string `json:"keySha256"`
 		Status string `json:"status"`
 	} `json:"executorKeys"`
@@ -138,6 +141,15 @@ func (c *client) exchange(ctx context.Context, code, verifier, callback string) 
 		result.ExpiresAt.After(time.Now().Add(11*time.Minute)) {
 		return errors.New("AuthRail returned an invalid setup grant")
 	}
+	if result.Purpose != "initial_setup" && result.Purpose != "credential_replacement" {
+		return errors.New("AuthRail returned an unsupported setup purpose")
+	}
+	if result.Purpose == "credential_replacement" && (result.Replacement == nil || !result.Replacement.valid(false)) {
+		return errors.New("AuthRail returned an invalid replacement confirmation")
+	}
+	if result.Purpose == "initial_setup" && result.Replacement != nil {
+		return errors.New("initial setup cannot carry credential replacement authority")
+	}
 	c.grant = result
 	return nil
 }
@@ -157,6 +169,11 @@ func (c *client) connection(ctx context.Context) (connection, error) {
 	for _, pin := range value.TrustedPins {
 		if !fingerprint.MatchString(pin) {
 			return connection{}, errors.New("invalid AuthRail signing key fingerprint")
+		}
+	}
+	if metadata := value.CurrentCredential; metadata != nil {
+		if !identifier.MatchString(metadata.ID) || metadata.Generation < 1 || metadata.ExpiresAt.IsZero() || metadata.ReplacementOf != "" && !identifier.MatchString(metadata.ReplacementOf) {
+			return connection{}, errors.New("AuthRail returned invalid current credential metadata")
 		}
 	}
 	if value.Integration != nil {

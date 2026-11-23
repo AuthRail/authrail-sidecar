@@ -28,6 +28,30 @@ unsafe file or different registered key stops setup without overwriting files.
 It contains no setup bearer or deployment credential. This connection step does
 not start a sidecar or establish that an application function has been protected.
 
+Native operational options are retained separately in versioned private metadata.
+The installer validates supported options, copies optional operator credentials and
+previous public keys into immutable private files, and atomically replaces only
+the configuration references during an explicit update. The current public key
+remains bound to the retained application key. A foreground restart loads these
+options without changing deployment credentials, Runtime state or queued work;
+unknown options and native/Docker ownership mismatches stop configuration.
+
+Explicit credential replacement uses a separate purpose-bound browser grant.
+The terminal saves one private versioned candidate journal before confirmation;
+the grant pins the predecessor ID/generation, candidate ID/digest and retained
+executor fingerprint. Initial setup cannot rotate credentials. An interrupted
+replacement resumes only the same candidate after fresh confirmation, including
+an already-committed candidate whose acknowledgement was lost. Legacy generation
+metadata can be filled once from the exact predecessor; known authority never
+rebases. Local credential promotion is atomic and never restores an older token.
+An installation lock fences setup/configuration and foreground runs. Docker
+replacement additionally verifies ownership, exact container/image and volumes,
+confirms stop, updates only its private deployment-token mount through a stopped
+helper, verifies the resulting file, then restarts that same container if needed.
+Native promotion uses a short existing Runtime file lease while stopped; no
+Runtime journal lease is held across browser or API calls. Committed replacement,
+local installation failure and restart failure remain separate recovery facts.
+
 | Owner | Responsibility |
 | --- | --- |
 | Protected application | Authenticate the caller, resolve the target, read trusted context, keep provider credentials, and execute the function. |
@@ -118,9 +142,17 @@ active bundle's result-hook coverage. Cross-session, duplicate, changed,
 missing, or incomplete history cannot clear a Guard. An exact earlier read
 may deny even when a Policy would allow.
 
-The ledger is bounded to 128 sessions and 256 read hooks per session. A full
-or lost ledger makes the decision unavailable; do not clear it to recover an
-existing instance. Small typed session values are usable only when listed in
+The private ledger bounds active sessions, outstanding hooks and distinct read
+Operation Versions. Managed sessions use sidecar-issued monotonic generations
+and signed hook sequences. Completed reads compact into ordered verified history
+and a bounded replay checkpoint. Retiring an exact generation atomically removes
+its full history while retaining the issuance watermark, so it cannot reopen.
+Reports and uncertain business effects keep their separate durable owners.
+Legacy histories remain readable. An explicit authenticated migration disables
+new legacy admissions and retires their rows together; ordinary managed admission
+does not change legacy compatibility. A full or lost ledger makes the decision
+unavailable; clearing files does not recover authority. Version2 journals fail
+closed on older binaries and must be preserved when changing matched releases. Small typed session values are usable only when listed in
 the reviewed Operation. Tool results do not establish prior business effects;
 those need authenticated execution receipts.
 
@@ -146,7 +178,9 @@ Before upload, the sidecar writes metadata to a private queue beside its
 state file. It retries after restart and while running. The queue holds at
 most 512 reports and has a 40 MiB file bound. A failed upload remains `queued`;
 a failed or full queue is `unavailable`. Recording failure never blocks an Observe
-function. Each sidecar instance owns its own queue.
+function. Each sidecar instance owns its own queue. Retry selects eligible reports
+in bounded batches and durably rotates attempted entries before delivery, so
+blocked or repeatedly rejected reports cannot starve later evidence.
 
 During application-key rotation, the configured new and previous public keys
 may verify assertions within the bounded overlap. The server can permanently

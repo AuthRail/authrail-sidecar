@@ -27,13 +27,17 @@ type trajectoryReadResult struct {
 }
 
 type trajectorySession struct {
-	PrincipalID    string                 `json:"principalId"`
-	SessionID      string                 `json:"sessionId"`
-	StartRequestID string                 `json:"startRequestId"`
-	Gap            bool                   `json:"gap"`
-	Reads          []string               `json:"reads"`
-	Calls          []trajectoryReadResult `json:"calls"`
-	Results        []trajectoryReadResult `json:"results"`
+	PrincipalID    string                  `json:"principalId"`
+	SessionID      string                  `json:"sessionId"`
+	StartRequestID string                  `json:"startRequestId,omitempty"`
+	Gap            bool                    `json:"gap"`
+	Reads          []string                `json:"reads"`
+	Calls          []trajectoryReadResult  `json:"calls"`
+	Results        []trajectoryReadResult  `json:"results"`
+	Generation     uint64                  `json:"generation,omitempty"`
+	IssuedSequence uint64                  `json:"issuedSequence,omitempty"`
+	PendingHooks   []managedTrajectoryHook `json:"pendingHooks,omitempty"`
+	Checkpoint     *managedTrajectoryHook  `json:"checkpoint,omitempty"`
 }
 
 type trajectoryLedger struct {
@@ -41,6 +45,8 @@ type trajectoryLedger struct {
 	OrganisationID string              `json:"organisationId"`
 	DeploymentID   string              `json:"deploymentId"`
 	Sessions       []trajectorySession `json:"sessions"`
+	HighWatermark  uint64              `json:"highWatermark,omitempty"`
+	LegacyDisabled bool                `json:"legacyDisabled,omitempty"`
 }
 
 func (s *Synchronizer) trajectoryLedgerPath() string { return s.options.StateFile + ".trajectory" }
@@ -77,20 +83,33 @@ func (s *Synchronizer) loadTrajectoryLedgerLocked() error {
 		return errors.New("trajectory history is unavailable")
 	}
 	data, err := os.ReadFile(s.trajectoryLedgerPath())
-	if err != nil || json.Unmarshal(data, &state) != nil || state.FormatVersion != 1 ||
+	if err != nil || json.Unmarshal(data, &state) != nil || (state.FormatVersion != 1 && state.FormatVersion != 2) || state.HighWatermark > maxTrajectoryCounter ||
 		state.OrganisationID != s.options.OrganisationID || state.DeploymentID != s.options.DeploymentID ||
 		len(state.Sessions) > maxTrajectorySessions {
 		return errors.New("trajectory history is invalid")
 	}
+	if state.FormatVersion == 1 && (state.HighWatermark != 0 || state.LegacyDisabled) {
+		return errors.New("trajectory checkpoint is invalid")
+	}
+	generations := map[uint64]bool{}
 	seen := make(map[string]struct{}, len(state.Sessions))
 	for _, session := range state.Sessions {
 		key := session.PrincipalID + "\x00" + session.SessionID
 		if !identityRefPattern.MatchString(session.PrincipalID) ||
 			!identityRefPattern.MatchString(session.SessionID) ||
-			!uuidPattern.MatchString(session.StartRequestID) ||
+			(session.Generation == 0 && !uuidPattern.MatchString(session.StartRequestID)) ||
 			len(session.Reads) > maxTrajectoryResults || len(session.Calls) > maxTrajectoryResults ||
 			len(session.Results) > maxTrajectoryResults {
 			return errors.New("trajectory history is invalid")
+		}
+		if session.Generation > 0 {
+			if generations[session.Generation] {
+				return errors.New("trajectory generation is duplicated")
+			}
+			generations[session.Generation] = true
+		}
+		if err := validateManagedTrajectorySession(state, session); err != nil {
+			return err
 		}
 		if _, duplicate := seen[key]; duplicate {
 			return errors.New("trajectory history is invalid")
@@ -135,6 +154,9 @@ func (s *Synchronizer) loadTrajectoryLedgerLocked() error {
 			if !contains(derivedReads, result.OperationVersionID) {
 				derivedReads = append(derivedReads, result.OperationVersionID)
 			}
+		}
+		if session.Generation > 0 {
+			continue
 		}
 		if len(derivedReads) != len(session.Reads) {
 			return errors.New("trajectory history is invalid")
@@ -203,11 +225,20 @@ func (s *Synchronizer) verifyTrajectoryLocked(request *EvaluationRequest, action
 		return err
 	}
 	snapshot := request.Trajectory
+	if snapshot != nil && snapshot.Generation > 0 {
+		return s.verifyManagedTrajectoryLocked(request, actionKey)
+	}
+	if snapshot != nil && s.trajectoryState.LegacyDisabled {
+		return errors.New("legacy trajectory protocol is disabled")
+	}
 	if snapshot == nil || !snapshot.Complete {
 		return nil
 	}
 	index := s.trajectorySessionLocked(request.Attribution.PrincipalID, request.Attribution.SessionID)
 	if index < 0 {
+		if s.trajectoryState.LegacyDisabled {
+			return errors.New("new trajectory sessions require admission")
+		}
 		if !snapshot.Start || request.Phase != "tool_call" ||
 			len(snapshot.PriorReadOperationVersionIDs) != 0 ||
 			len(s.trajectoryState.Sessions) >= maxTrajectorySessions {
@@ -224,6 +255,9 @@ func (s *Synchronizer) verifyTrajectoryLocked(request *EvaluationRequest, action
 		index = len(s.trajectoryState.Sessions) - 1
 	}
 	session := s.trajectoryState.Sessions[index]
+	if session.Generation != 0 {
+		return errors.New("trajectory generation is required")
+	}
 	if session.Gap || (snapshot.Start && session.StartRequestID != request.RequestID) {
 		return errors.New("trajectory history is unavailable")
 	}
@@ -280,7 +314,13 @@ func (s *Synchronizer) markTrajectoryGapLocked(request EvaluationRequest) error 
 	next := s.trajectoryState
 	next.Sessions = append([]trajectorySession(nil), next.Sessions...)
 	index := s.trajectorySessionLocked(request.Attribution.PrincipalID, request.Attribution.SessionID)
+	if request.Trajectory != nil && request.Trajectory.Generation > 0 && (index < 0 || next.Sessions[index].Generation != request.Trajectory.Generation) {
+		return errors.New("trajectory generation is retired")
+	}
 	if index < 0 {
+		if s.trajectoryState.LegacyDisabled {
+			return errors.New("legacy trajectory protocol is disabled")
+		}
 		if len(next.Sessions) >= maxTrajectorySessions {
 			return errors.New("trajectory history is full")
 		}
@@ -297,7 +337,7 @@ func (s *Synchronizer) markTrajectoryGapLocked(request EvaluationRequest) error 
 	return s.saveTrajectoryLedgerLocked(next)
 }
 
-func (s *Synchronizer) recordTrajectoryResultLocked(request EvaluationRequest,
+func (s *Synchronizer) recordLegacyTrajectoryResultLocked(request EvaluationRequest,
 	actionKey string, evaluation Evaluation, retainedCertificateID ...string) error {
 	if !evaluation.readResult && !evaluation.readCall {
 		return nil

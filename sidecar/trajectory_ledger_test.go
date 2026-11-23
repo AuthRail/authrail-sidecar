@@ -156,7 +156,7 @@ func TestTrajectoryLedgerRequiresSessionStartAndExactResultReplay(t *testing.T) 
 	request.RequestID = ledgerTargetRequestID
 	request.Trajectory = &TrajectorySnapshot{SessionID: request.Attribution.SessionID,
 		Complete: true, PriorReadOperationVersionIDs: []string{}}
-	if result := ledgerDecision(t, syncer, request, telemetry); result.Coverage != "unavailable" || result.Mode != "observe" {
+	if result := ledgerDecision(t, syncer, request, telemetry); result.Coverage != "unavailable" || result.Mode != "enforce" || result.Enforced {
 		t.Fatalf("unavailable wire fallback changed: %+v", result)
 	}
 	logs.Shutdown(context.Background())

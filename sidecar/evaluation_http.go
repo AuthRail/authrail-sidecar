@@ -130,7 +130,7 @@ func EvaluationHandler(syncer *Synchronizer, adapterToken string, telemetry ...*
 
 func writeTrajectoryUnavailable(w http.ResponseWriter, request EvaluationRequest, mode string, telemetry ...*Telemetry) {
 	w.Header().Set("Content-Type", "application/json")
-	evaluation := Evaluation{RequestID: request.RequestID, Mode: "observe",
+	evaluation := Evaluation{RequestID: request.RequestID, Mode: mode,
 		Enforced: false, Coverage: "unavailable", Outcome: "additional_context_required",
 		ReasonCodes: []string{"trajectory_unverified"},
 		Unresolved: []UnresolvedField{{Root: "trajectory",

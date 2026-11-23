@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -466,5 +467,58 @@ func TestObserveDeliveryIsOwnedAcrossForegroundAndRetry(t *testing.T) {
 	}
 	if requests.Load() != 1 || syncer.Snapshot().PendingReports != 0 {
 		t.Fatal("delivery was duplicated or left queued")
+	}
+}
+
+func TestObserveRetryReachesTailAfterBlockedOrRejectedHeadAcrossRestart(t *testing.T) {
+	for _, blocked := range []bool{true, false} {
+		t.Run(fmt.Sprintf("blocked-%t", blocked), func(t *testing.T) {
+			syncer := decisionSynchronizer(t, nil)
+			body := json.RawMessage(`{"formatVersion":1,"inputSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","attribution":{"principalId":"staff_123","sessionId":"task_123","resourceId":null},"report":{"operationVersionId":"00000000-0000-4000-8000-000000000008","phase":"tool_call","evaluation":{"requestId":"old"}}}`)
+			for i := 0; i < maxObserveRetryBatch; i++ {
+				entry := queuedObserve{ActionKey: fmt.Sprintf("head-%d", i), Phase: "tool_call", Body: body}
+				if blocked {
+					entry.BlockedReason = "application_key_closed"
+				}
+				if _, err := syncer.enqueueObserve(entry); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := syncer.enqueueObserve(queuedObserve{ActionKey: "valid-tail", Phase: "tool_call", Body: body}); err != nil {
+				t.Fatal(err)
+			}
+			delivered := 0
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Idempotency-Key") != "valid-tail" {
+					w.WriteHeader(http.StatusConflict)
+					return
+				}
+				delivered++
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"actionId":"00000000-0000-4000-8000-000000000020","certificateId":"00000000-0000-4000-8000-000000000021","replayed":false}`))
+			}))
+			defer upstream.Close()
+			syncer.options.ControlPlaneURL, syncer.options.Client = upstream.URL, upstream.Client()
+			_ = syncer.RetryObservations(context.Background())
+			if blocked && delivered != 1 {
+				t.Fatal("blocked head consumed the retry batch")
+			}
+			if !blocked {
+				if delivered != 0 {
+					t.Fatal("initial batch exceeded its limit")
+				}
+				restarted := &Synchronizer{options: syncer.options, state: syncer.state}
+				_ = restarted.RetryObservations(context.Background())
+				syncer = restarted
+			}
+			if delivered != 1 || len(syncer.observeQueue.Entries) != maxObserveRetryBatch {
+				t.Fatal("valid tail did not drain while failed evidence stayed retained")
+			}
+			for _, retained := range syncer.observeQueue.Entries {
+				if retained.ActionKey == "valid-tail" || !bytes.Equal(retained.Body, body) {
+					t.Fatal("retry changed or discarded original report evidence")
+				}
+			}
+		})
 	}
 }

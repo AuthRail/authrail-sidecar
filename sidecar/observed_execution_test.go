@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -74,5 +75,46 @@ func TestObservedOutcomeQueueSurvivesRestartAndAuthenticatesEvidence(t *testing.
 	}
 	if len(restarted.observeQueue.Outcomes) != 0 || sends != 3 {
 		t.Fatalf("delivery not drained: %d %d", len(restarted.observeQueue.Outcomes), sends)
+	}
+}
+
+func TestObservedOutcomeRetryRotationSurvivesRestartWithoutDroppingFailedEvidence(t *testing.T) {
+	syncer := decisionSynchronizer(t, nil)
+	for i := 0; i <= maxObserveRetryBatch; i++ {
+		receipt := observedExecutionReceipt{OperationVersionID: "00000000-0000-4000-8000-000000000003", ActionKey: fmt.Sprintf("intent-%d", i), AttemptID: fmt.Sprintf("00000000-0000-4000-8000-%012d", i), Event: "succeeded", InputSHA256: strings.Repeat("a", 64), ProviderIdempotencyKey: "effect-key", KeySHA256: strings.Repeat("b", 64), Proof: IdentityProof{IssuedAt: 1, ExpiresAt: 31, Signature: base64.RawURLEncoding.EncodeToString(make([]byte, ed25519.SignatureSize))}}
+		if err := syncer.enqueueExecutionOutcome(queuedExecutionOutcome{Receipt: receipt}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	delivered := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var receipt observedExecutionReceipt
+		if json.NewDecoder(r.Body).Decode(&receipt) != nil {
+			t.Error("invalid receipt body")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if receipt.ActionKey != fmt.Sprintf("intent-%d", maxObserveRetryBatch) {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		delivered++
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"receiptId":"00000000-0000-4000-8000-000000000010","actionId":"00000000-0000-4000-8000-000000000011","state":"succeeded","replayed":false}`))
+	}))
+	defer upstream.Close()
+	syncer.options.ControlPlaneURL, syncer.options.Client = upstream.URL, upstream.Client()
+	if err := syncer.RetryObservations(context.Background()); err == nil {
+		t.Fatal("failed reports were described as drained")
+	}
+	if delivered != 0 {
+		t.Fatal("initial batch exceeded its limit")
+	}
+	restarted := &Synchronizer{options: syncer.options, state: syncer.state}
+	if err := restarted.RetryObservations(context.Background()); err == nil {
+		t.Fatal("remaining failed reports were hidden")
+	}
+	if delivered != 1 || len(restarted.observeQueue.Outcomes) != maxObserveRetryBatch {
+		t.Fatal("valid outcome tail starved or failed evidence was discarded")
 	}
 }

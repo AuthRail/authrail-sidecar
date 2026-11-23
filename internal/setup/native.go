@@ -18,7 +18,7 @@ import (
 
 // A native installation runs in the foreground. Closing it gracefully stops only
 // this child; the caller's state, signing key and credentials remain on disk.
-func runNative(ctx context.Context, directory, origin, address string, value connection, output io.Writer) error {
+func runNative(ctx context.Context, directory, origin, address string, value connection, inputs map[string]string, output io.Writer) error {
 	if _, err := newClient(origin); err != nil {
 		return err
 	}
@@ -29,6 +29,14 @@ func runNative(ctx context.Context, directory, origin, address string, value con
 	absolute, err := filepath.Abs(directory)
 	if err != nil {
 		return errors.New("cannot identify the native installation directory")
+	}
+	owned, err := installationLock(absolute)
+	if err != nil {
+		return err
+	}
+	defer owned.Close()
+	if err := checkReplacementStart(absolute); err != nil {
+		return err
 	}
 	root, err := privateRoot(absolute)
 	if err != nil {
@@ -56,6 +64,14 @@ func runNative(ctx context.Context, directory, origin, address string, value con
 		return errors.New("the application's original private key must be present")
 	}
 	key, err := prepareKey(absolute)
+	if err != nil {
+		return err
+	}
+	options, err := prepareNativeOptions(absolute, key, inputs, false)
+	if err != nil {
+		return err
+	}
+	optionalEnvironment, err := nativeEnvironment(absolute, options)
 	if err != nil {
 		return err
 	}
@@ -118,6 +134,7 @@ func runNative(ctx context.Context, directory, origin, address string, value con
 		"AUTHRAIL_DEPLOYMENT_TOKEN="+strings.TrimSpace(string(token)), "AUTHRAIL_ADAPTER_TOKEN="+strings.TrimSpace(string(adapter)),
 		"AUTHRAIL_EXECUTOR_PUBLIC_KEY_FILE="+filepath.Join(absolute, "executor-public.pem"),
 		"AUTHRAIL_STATE_FILE="+filepath.Join(state, "state.json"), "AUTHRAIL_HEALTH_ADDR="+address)
+	command.Env = append(command.Env, optionalEnvironment...)
 	command.Stdout, command.Stderr = logFile, logFile
 	// Do not borrow another installation's listener or terminate its process.
 	listener, err := net.Listen("tcp", address)

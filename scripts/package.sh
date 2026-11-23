@@ -13,6 +13,11 @@ esac
 
 repository=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 revision=$(git -C "$repository" rev-parse --verify HEAD 2>/dev/null || printf unknown)
+if [ "$revision" != unknown ]; then
+  if ! git -C "$repository" diff --quiet HEAD -- || [ -n "$(git -C "$repository" ls-files --others --exclude-standard)" ]; then
+    revision="${revision}-dirty"
+  fi
+fi
 platform_os=$(go env GOOS)
 platform_arch=$(go env GOARCH)
 name="authrail-sidecar-${version}-${platform_os}-${platform_arch}"

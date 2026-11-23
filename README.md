@@ -187,6 +187,115 @@ private files. Native installations stop with Ctrl+C; restart with:
 ./authrail-sidecar installation run --directory "$HOME/.local/share/authrail/my-deployment"
 ```
 
+### Native operational options in repository source
+
+The following configuration commands describe current source, not released setup
+0.2.0. They do not change the published package or Docker image references above.
+
+Native setup accepts `--sync-interval`, `--otlp-endpoint`,
+`--operator-token-file`, `--executor-public-key-file` and
+`--previous-executor-public-key-file`. Their corresponding `AUTHRAIL_*` variables
+use the same names with underscores; explicit flags take precedence. An operator
+secret is accepted only through its private file, never a command argument.
+The current public-key file must match the application's retained key; this is
+not a key replacement operation. A previous public key enables local signature
+verification only; it does not extend the server's registered overlap or grants.
+
+Store input token/key files with mode 0600 in a private directory. The installer
+copies optional inputs into private immutable files inside the installation and
+saves references in versioned `native-options.json`, without secret values. Later
+native runs reuse these copies even if the original input files are unavailable.
+Changing inherited options does not silently replace saved settings. Use the
+explicit configuration command before restarting:
+
+```sh
+./authrail-sidecar installation configure --directory /private/application/authrail \
+  --sync-interval 5s --otlp-endpoint https://collector.example \
+  --operator-token-file /private/application/operator-token
+```
+
+Unspecified settings remain saved; an explicit empty flag, such as
+`--otlp-endpoint=`, clears that optional setting. Configuration neither starts a
+daemon nor changes a running process. Stop the native foreground process with
+Ctrl+C, then use `installation run` with the same directory. Retained option files,
+deployment/adapter credentials, application keys, journals and state are preserved;
+configuration never cleans them up or switches a Docker installation to native.
+
+The sync interval must be at least one second. A remote Collector requires HTTPS
+with normal certificate verification; HTTP is accepted only for loopback. There
+is no TLS-disable or timeout override: control-plane requests retain their
+ten-second deadline, and OTLP exports retain their 500ms deadline without retries.
+Unsupported `AUTHRAIL_*` native options are rejected. Guided installation continues
+to own the API/organisation/deployment identity, signing pins, deployment and adapter
+credentials and state path; inherited Runtime values cannot override them. The
+listener remains controlled by `--listen`. `AUTHRAIL_SETUP_API_URL` and the
+documented `AUTHRAIL_API_URL` shell helper are setup inputs, not child Runtime
+overrides.
+
+### Credential replacement in repository source
+
+This command describes current source, not the released setup executable or
+published image. Ordinary setup preserves existing credentials. To deliberately
+replace this installation's deployment credential, keep its private directory
+and pause the protected application, then run:
+
+```sh
+./authrail-sidecar installation replace-credential --directory /private/application/authrail
+```
+
+The terminal privately stages one candidate before opening AuthRail. Sign in and
+confirm the exact workspace, deployment and predecessor credential. Browser URLs
+contain identifiers and fingerprints, never the credential. A changed predecessor,
+application key or candidate stops replacement; the command never silently adopts
+another current credential. Older installations without saved generation metadata
+may resolve it once from the same predecessor during fresh human confirmation.
+
+Docker replacement verifies this installation's container, image and retained
+volumes, confirms the container stopped, and updates only its deployment secret.
+It restarts that same container only if it was previously running. Native
+replacement requires a stopped foreground owner and leaves it stopped; restart
+with `installation run` using the same directory. Application keys, local SDK
+access, Runtime state, pending reports and unknown effects are retained.
+
+If confirmation, delivery, secret installation or restart is interrupted, keep the
+private replacement journal and candidate files and rerun the same command. It
+requires fresh browser confirmation and resumes that exact candidate; it does
+not blindly issue a different credential or roll back committed replacement.
+A committed replacement with a failed local restart is reported separately.
+Do not restore an older token or remove journals to bypass a conflict. Legacy
+native installations whose process ownership cannot be verified must first use
+the current foreground owner, then stop it before replacement.
+
+### Docker version changes in repository source
+
+The current source provides explicit version transitions, separate from released
+setup 0.2.0. It still selects the same pinned guided Runtime image above. Running
+upgrade today therefore reports that it is already current; rollback requires
+an exact retained approved predecessor. These commands do not accept arbitrary
+images, mutable tags or credentials:
+
+```sh
+./authrail-sidecar installation upgrade --directory /private/application/authrail --application-paused
+./authrail-sidecar installation rollback --directory /private/application/authrail --application-paused
+```
+
+Before a future compatible image transition, pause the protected application.
+The acknowledgement confirms this owner step; the installer does not control
+the application. It verifies both images and the owned volumes, confirms the
+sidecar stopped, checks actual state formats, retains the old stopped container,
+and starts the verified target on the same state and credentials. Afterward,
+the application owner must recreate/rejoin its executor to the new container's
+network namespace before resuming protected requests. Readiness does not prove
+application coverage or external business effects.
+
+If interrupted, rerun the same command with the same directory and paused
+acknowledgement. Keep its private transition journal and retained containers.
+Incomplete version and credential transitions cannot bypass each other's locks.
+Rollback is refused when the predecessor cannot read the latest or possibly
+written state formats; it never restores an old state snapshot or credential.
+A future published target and explicitly reviewed compatibility entry are still
+required before this source can perform a production image upgrade.
+
 Preserve the whole installation directory and volumes through upgrades. They
 contain keys, queued reports and recovery information. Replacing that storage
 with a blank or older copy could lose reports or roll back configuration
@@ -214,8 +323,9 @@ adapter/Runtime combination; a source build is not a package release.
 ## Configuration reference
 
 An operator using an existing deployment tool can supply the settings below
-to the Runtime process. Guided setup creates its own configuration; additional
-shell variables are not automatically forwarded into its process or container.
+to the Runtime process. Guided setup owns its connection and storage settings.
+The source native installer supports the explicit persisted options above;
+other shell variables are not automatically forwarded into its process or container.
 
 | Variable | Purpose |
 | --- | --- |

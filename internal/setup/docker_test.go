@@ -71,7 +71,7 @@ func TestPublishedDockerInstallationRetainsPrivateState(t *testing.T) {
 		t.Fatalf("sidecar did not start: %v", err)
 	}
 	firstID := container.ID
-	if err := runNative(ctx, directory, "https://setup-verification.invalid", "127.0.0.1:7078", value, io.Discard); err == nil {
+	if err := runNative(ctx, directory, "https://setup-verification.invalid", "127.0.0.1:7078", value, nil, io.Discard); err == nil {
 		t.Fatal("a Docker installation was silently switched to native state")
 	}
 	data, err := dockerCommand(ctx, nil, "cp", container.ID+":/run/secrets/.", "-")

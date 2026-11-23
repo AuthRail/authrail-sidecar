@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"net/url"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -26,15 +25,21 @@ type dockerInstallation struct {
 	owner, container, stateVolume, credentialsVolume string
 	directory, origin                                string
 	connection                                       connection
+	commandRunner                                    func(context.Context, io.Reader, ...string) ([]byte, error)
+	artifacts                                        []dockerArtifact
+	targetImage                                      string
 }
 
 type dockerContainer struct {
 	ID     string `json:"Id"`
+	Name   string `json:"Name"`
 	Config struct {
-		Image  string
-		User   string
-		Env    []string
-		Labels map[string]string
+		Image      string
+		User       string
+		Env        []string
+		Entrypoint []string
+		Cmd        []string
+		Labels     map[string]string
 	}
 	HostConfig struct {
 		ReadonlyRootfs bool
@@ -74,18 +79,28 @@ func dockerFor(directory, origin string, value connection) (*dockerInstallation,
 		stateVolume: name + "-state", credentialsVolume: name + "-credentials", directory: canonical, origin: origin, connection: value}, nil
 }
 
-type boundedOutput struct{ bytes.Buffer }
+type boundedOutput struct {
+	bytes.Buffer
+	limit int
+}
 
 func (b *boundedOutput) Write(data []byte) (int, error) {
-	if b.Len()+len(data) > 1024*1024 {
+	limit := b.limit
+	if limit == 0 {
+		limit = 1024 * 1024
+	}
+	if b.Len()+len(data) > limit {
 		return 0, errors.New("Docker response exceeds the setup limit")
 	}
 	return b.Buffer.Write(data)
 }
 
 func dockerCommand(ctx context.Context, input io.Reader, args ...string) ([]byte, error) {
+	return dockerCommandBounded(ctx, input, 1024*1024, args...)
+}
+func dockerCommandBounded(ctx context.Context, input io.Reader, limit int, args ...string) ([]byte, error) {
 	command := exec.CommandContext(ctx, "docker", args...)
-	var output boundedOutput
+	output := boundedOutput{limit: limit}
 	command.Stdout = &output
 	command.Stdin = input
 	// Docker diagnostics can contain operator configuration. Keep them out of transcripts.
@@ -97,7 +112,7 @@ func dockerCommand(ctx context.Context, input io.Reader, args ...string) ([]byte
 }
 
 func (d *dockerInstallation) ownedVolume(ctx context.Context, name string, allowCreate bool) error {
-	list, err := dockerCommand(ctx, nil, "volume", "ls", "--format", "{{.Name}}", "--filter", "name=^"+name+"$")
+	list, err := d.command(ctx, nil, "volume", "ls", "--format", "{{.Name}}", "--filter", "name=^"+name+"$")
 	if err != nil {
 		return err
 	}
@@ -105,11 +120,11 @@ func (d *dockerInstallation) ownedVolume(ctx context.Context, name string, allow
 		if !allowCreate {
 			return errors.New("a retained installation volume is missing; restore its state before restarting, rather than creating empty state")
 		}
-		if _, err := dockerCommand(ctx, nil, "volume", "create", "--label", installationLabel+"="+d.owner, name); err != nil {
+		if _, err := d.command(ctx, nil, "volume", "create", "--label", installationLabel+"="+d.owner, name); err != nil {
 			return err
 		}
 	}
-	data, err := dockerCommand(ctx, nil, "volume", "inspect", name)
+	data, err := d.command(ctx, nil, "volume", "inspect", name)
 	var values []struct {
 		Name   string
 		Labels map[string]string
@@ -121,62 +136,71 @@ func (d *dockerInstallation) ownedVolume(ctx context.Context, name string, allow
 }
 
 func (d *dockerInstallation) receipt() (bool, error) {
-	root, err := privateRoot(d.directory)
-	if err != nil {
-		return false, err
-	}
-	defer root.Close()
-	if _, err := root.Lstat("native-installation"); !errors.Is(err, os.ErrNotExist) {
-		return false, errors.New("this directory has a native installation; review its state and pause it before arranging a Docker migration")
-	}
-	data, err := readPrivate(root, "docker-installation")
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil || string(data) != d.owner+"\n"+publishedImage+"\n" {
-		return false, errors.New("the saved Docker installation does not match this configuration; existing state was left unchanged")
-	}
-	return true, nil
+	value, err := d.readReceipt()
+	return value != nil, err
 }
-
 func (d *dockerInstallation) retainReceipt() error {
-	exists, err := d.receipt()
-	if err != nil || exists {
+	value, err := d.readReceipt()
+	if err != nil || value != nil {
 		return err
 	}
-	root, err := privateRoot(d.directory)
+	artifact, err := d.targetArtifact()
 	if err != nil {
 		return err
 	}
-	defer root.Close()
-	return createPrivate(root, "docker-installation", []byte(d.owner+"\n"+publishedImage+"\n"))
+	return d.saveReceipt(dockerReceipt{FormatVersion: 1, Owner: d.owner, Image: artifact.Image, HighestWritten: artifact.Writes})
 }
 
 func (d *dockerInstallation) inspect(ctx context.Context) (*dockerContainer, error) {
-	list, err := dockerCommand(ctx, nil, "ps", "-a", "--format", "{{.ID}}", "--filter", "name=^/"+d.container+"$")
+	list, err := d.command(ctx, nil, "ps", "-a", "--format", "{{.ID}}", "--filter", "name=^/"+d.container+"$")
 	if err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(string(list)) == "" {
 		return nil, nil
 	}
-	data, err := dockerCommand(ctx, nil, "inspect", "--type", "container", d.container)
+	artifact, err := d.installedArtifact()
+	if err != nil {
+		return nil, err
+	}
+	return d.inspectReference(ctx, d.container, artifact)
+}
+func (d *dockerInstallation) inspectReference(ctx context.Context, reference string, artifact dockerArtifact) (*dockerContainer, error) {
+	data, err := d.command(ctx, nil, "inspect", "--type", "container", reference)
 	var values []dockerContainer
 	if err != nil || json.Unmarshal(data, &values) != nil || len(values) != 1 {
 		return nil, errors.New("cannot inspect this Docker installation")
 	}
 	value := &values[0]
-	if value.Config.Labels[installationLabel] != d.owner || value.Config.Image != publishedImage ||
+	if value.Config.Labels[installationLabel] != d.owner || value.Config.Image != artifact.Image ||
 		value.Config.User != "10001:10001" || !value.HostConfig.ReadonlyRootfs || value.HostConfig.Privileged ||
+		len(value.Config.Entrypoint) != 1 || value.Config.Entrypoint[0] != "/usr/local/bin/authrail-container" || len(value.Config.Cmd) != 0 ||
 		len(value.HostConfig.PortBindings) != 0 || len(value.HostConfig.CapAdd) != 0 ||
 		value.HostConfig.NetworkMode != "bridge" || !has(value.HostConfig.CapDrop, "ALL") ||
 		!has(value.HostConfig.SecurityOpt, "no-new-privileges:true") || len(value.Mounts) != 2 {
 		return nil, errors.New("the existing container does not match this private installation; it was left unchanged")
 	}
+	seenMounts := map[string]bool{}
 	for _, mount := range value.Mounts {
-		if mount.Type != "volume" || !(mount.Name == d.stateVolume && mount.Destination == "/var/lib/authrail" && mount.RW ||
+		if seenMounts[mount.Destination] || mount.Type != "volume" || !(mount.Name == d.stateVolume && mount.Destination == "/var/lib/authrail" && mount.RW ||
 			mount.Name == d.credentialsVolume && mount.Destination == "/run/secrets" && !mount.RW) {
 			return nil, errors.New("the existing container has unexpected storage; it was left unchanged")
+		}
+		seenMounts[mount.Destination] = true
+	}
+	expectedEnvironment := map[string]string{}
+	for _, expected := range d.environment() {
+		key, _, _ := strings.Cut(expected, "=")
+		expectedEnvironment[key] = expected
+	}
+	seenEnvironment := map[string]bool{}
+	for _, actual := range value.Config.Env {
+		key, _, _ := strings.Cut(actual, "=")
+		if strings.HasPrefix(key, "AUTHRAIL_") {
+			if seenEnvironment[key] || expectedEnvironment[key] != actual {
+				return nil, errors.New("the existing container overrides installer-owned Runtime configuration")
+			}
+			seenEnvironment[key] = true
 		}
 	}
 	for _, expected := range d.environment() {
@@ -198,6 +222,7 @@ func has(values []string, expected string) bool {
 
 func (d *dockerInstallation) environment() []string {
 	return []string{"AUTHRAIL_CONTROL_PLANE_URL=" + d.origin, "AUTHRAIL_ORGANISATION_ID=" + d.connection.OrganisationID,
+		"AUTHRAIL_STATE_FILE=/var/lib/authrail/state.json",
 		"AUTHRAIL_DEPLOYMENT_ID=" + d.connection.DeploymentID, "AUTHRAIL_TRUSTED_KEY_SHA256=" + strings.Join(d.connection.TrustedPins, ","),
 		"AUTHRAIL_DEPLOYMENT_TOKEN_FILE=/run/secrets/deployment-token", "AUTHRAIL_ADAPTER_TOKEN_FILE=/run/secrets/adapter-token",
 		"AUTHRAIL_EXECUTOR_PUBLIC_KEY_FILE=/run/secrets/executor-public.pem"}
@@ -228,7 +253,7 @@ func (d *dockerInstallation) populateCredentials(ctx context.Context) error {
 	}
 	// Copy through stdin into a stopped disposable container: no secrets in argv,
 	// environment, image layers or host files with loosened permissions.
-	helper, err := dockerCommand(ctx, nil, "create", "--network", "none", "--label", installationLabel+"="+d.owner,
+	helper, err := d.command(ctx, nil, "create", "--network", "none", "--label", installationLabel+"="+d.owner,
 		"--mount", "type=volume,src="+d.credentialsVolume+",dst=/run/secrets", publishedImage)
 	if err != nil {
 		return err
@@ -240,14 +265,30 @@ func (d *dockerInstallation) populateCredentials(ctx context.Context) error {
 	defer func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_, _ = dockerCommand(cleanup, nil, "rm", id)
+		_, _ = d.command(cleanup, nil, "rm", id)
 	}()
-	_, err = dockerCommand(ctx, bytes.NewReader(archive.Bytes()), "cp", "-a", "-", id+":/run/secrets")
+	_, err = d.command(ctx, bytes.NewReader(archive.Bytes()), "cp", "-a", "-", id+":/run/secrets")
 	return err
 }
 
 func (d *dockerInstallation) start(ctx context.Context, output io.Writer) error {
-	if _, err := dockerCommand(ctx, nil, "info", "--format", "{{.ServerVersion}}"); err != nil {
+	owned, err := installationLock(d.directory)
+	if err != nil {
+		return err
+	}
+	defer owned.Close()
+	return d.startOwned(ctx, output)
+}
+
+func (d *dockerInstallation) startOwned(ctx context.Context, output io.Writer) error {
+	if err := checkReplacementStart(d.directory); err != nil {
+		return err
+	}
+	artifact, err := d.installedArtifact()
+	if err != nil {
+		return err
+	}
+	if _, err := d.command(ctx, nil, "info", "--format", "{{.ServerVersion}}"); err != nil {
 		return err
 	}
 	container, err := d.inspect(ctx)
@@ -273,34 +314,13 @@ func (d *dockerInstallation) start(ctx context.Context, output io.Writer) error 
 		return err
 	}
 	if container == nil {
-		if _, err := dockerCommand(ctx, nil, "image", "inspect", publishedImage); err != nil {
-			fmt.Fprintln(output, "Downloading the published AuthRail sidecar image…")
-			if _, err := dockerCommand(ctx, nil, "pull", publishedImage); err != nil {
-				return err
-			}
-		}
-		version, err := dockerCommand(ctx, nil, "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
-			"--security-opt", "no-new-privileges:true", "--entrypoint", "/usr/local/bin/authrail-sidecar", publishedImage, "--version")
-		var build struct {
-			Version, Revision                              string
-			BundleFormat, LocalProtocolFormat, StateFormat int
-		}
-		if err != nil || json.Unmarshal(version, &build) != nil || build.Version != "0.1.0" ||
-			build.Revision != "5547cc5041558aaa23437b484e7a789600de6c5e" || build.BundleFormat != 1 || build.LocalProtocolFormat != 1 || build.StateFormat != 1 {
-			return errors.New("the published image does not match the supported sidecar contract")
+		if err := d.verifyArtifact(ctx, artifact, true, output); err != nil {
+			return err
 		}
 		if err := d.populateCredentials(ctx); err != nil {
 			return err
 		}
-		args := []string{"create", "--name", d.container, "--label", installationLabel + "=" + d.owner, "--network", "bridge",
-			"--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--restart", "unless-stopped",
-			"--stop-timeout", "15", "--mount", "type=volume,src=" + d.stateVolume + ",dst=/var/lib/authrail",
-			"--mount", "type=volume,src=" + d.credentialsVolume + ",dst=/run/secrets,readonly"}
-		for _, value := range d.environment() {
-			args = append(args, "--env", value)
-		}
-		args = append(args, publishedImage)
-		if _, err := dockerCommand(ctx, nil, args...); err != nil {
+		if _, err := d.command(ctx, nil, d.createArguments(d.container, artifact.Image, "")...); err != nil {
 			return err
 		}
 		container, err = d.inspect(ctx)
@@ -309,7 +329,7 @@ func (d *dockerInstallation) start(ctx context.Context, output io.Writer) error 
 		}
 	}
 	if !container.State.Running {
-		if _, err := dockerCommand(ctx, nil, "start", container.ID); err != nil {
+		if _, err := d.command(ctx, nil, "start", container.ID); err != nil {
 			return err
 		}
 	}
@@ -317,7 +337,7 @@ func (d *dockerInstallation) start(ctx context.Context, output io.Writer) error 
 	deadline, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	for {
-		if _, err := dockerCommand(deadline, nil, "exec", container.ID, "/usr/local/bin/authrail-container", "health"); err == nil {
+		if _, err := d.command(deadline, nil, "exec", container.ID, "/usr/local/bin/authrail-container", "health"); err == nil {
 			fmt.Fprintln(output, "Sidecar has a valid signed rule bundle. No protected application request has been verified yet.")
 			fmt.Fprintln(output, "The application must run in a container with --network container:"+d.container+" and use http://127.0.0.1:7078.")
 			fmt.Fprintln(output, "Its adapter token and private application key stay in the protected application. The agent must not join this network namespace.")
@@ -329,4 +349,11 @@ func (d *dockerInstallation) start(ctx context.Context, output io.Writer) error 
 		case <-time.After(time.Second):
 		}
 	}
+}
+
+func (d *dockerInstallation) command(ctx context.Context, input io.Reader, args ...string) ([]byte, error) {
+	if d.commandRunner != nil {
+		return d.commandRunner(ctx, input, args...)
+	}
+	return dockerCommand(ctx, input, args...)
 }

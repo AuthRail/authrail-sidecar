@@ -14,6 +14,7 @@ import (
 )
 
 const maxObserveReports = 512
+const maxObserveRetryBatch = 16
 const maxObserveReportBytes = 64 * 1024
 const maxObserveQueueBytes = 40 * 1024 * 1024
 
@@ -280,11 +281,27 @@ func (s *Synchronizer) RetryObservations(ctx context.Context) error {
 		s.observeMu.Unlock()
 		return err
 	}
-	entries := append([]queuedObserve{}, s.observeQueue.Entries...)
-	s.observeMu.Unlock()
-	if len(entries) > 16 {
-		entries = entries[:16]
+	entries := make([]queuedObserve, 0, maxObserveRetryBatch)
+	remaining := make([]queuedObserve, 0, len(s.observeQueue.Entries))
+	for _, entry := range s.observeQueue.Entries {
+		if len(entries) < maxObserveRetryBatch && entry.BlockedReason == "" && !s.observeInFlight[observeDeliveryKey(entry)] {
+			entries = append(entries, entry)
+		} else {
+			remaining = append(remaining, entry)
+		}
 	}
+	if len(entries) > 0 && len(remaining) > 0 {
+		// Persist rotation before dispatch: rejected head entries must not starve
+		// later evidence, including after a restart. Reports themselves stay exact.
+		next := s.observeQueue
+		next.Entries = append(remaining, entries...)
+		if err := s.saveObserveQueueLocked(next); err != nil {
+			s.observeMu.Unlock()
+			return err
+		}
+		s.observeQueue = next
+	}
+	s.observeMu.Unlock()
 	var failed bool
 	for _, entry := range entries {
 		if entry.BlockedReason != "" {

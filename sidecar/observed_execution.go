@@ -185,10 +185,19 @@ func (s *Synchronizer) sendExecutionOutcome(ctx context.Context, entry queuedExe
 func (s *Synchronizer) retryExecutionOutcomes(ctx context.Context) error {
 	s.observeMu.Lock()
 	entries := append([]queuedExecutionOutcome{}, s.observeQueue.Outcomes...)
-	s.observeMu.Unlock()
-	if len(entries) > 16 {
-		entries = entries[:16]
+	if len(entries) > maxObserveRetryBatch {
+		entries = entries[:maxObserveRetryBatch]
+		// Outcome reports share the evidence queue's durable fair rotation; this
+		// never invokes the underlying business operation or replaces its identity.
+		next := s.observeQueue
+		next.Outcomes = append(append([]queuedExecutionOutcome{}, next.Outcomes[maxObserveRetryBatch:]...), entries...)
+		if err := s.saveObserveQueueLocked(next); err != nil {
+			s.observeMu.Unlock()
+			return err
+		}
+		s.observeQueue = next
 	}
+	s.observeMu.Unlock()
 	var failed bool
 	for _, entry := range entries {
 		if ctx.Err() != nil {

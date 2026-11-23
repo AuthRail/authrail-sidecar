@@ -108,6 +108,36 @@ The optional W3C `traceparent` header is validated and forwarded with checks,
 claims, receipts, and queued Observe reports. It is correlation only. Do not
 put sensitive payloads in trace fields or use them as identity or proof.
 
+## Managed trajectory sessions
+
+The adapter-authenticated local listener provides these source APIs:
+
+- `POST /trajectory/sessions`, with `principalId` and `sessionId`, admits or
+  inspects one active session. It returns those identities, a sidecar-issued
+  `generation` and `nextSequence`. Repeating admission for the active identity
+  returns its current generation; callers never choose an issued generation.
+- `POST /trajectory/sessions/retire`, with those identities and the exact
+  `generation`, returns204. A repeated retirement cannot close a replacement
+  generation using the same session name. Retirement ends trajectory history,
+  not pending execution, approvals, evidence delivery or uncertain effects.
+- `POST /trajectory/sessions/migrate-legacy`, with `disableLegacy: true`, is an
+  explicit compatibility change. It returns `legacyDisabled: true` and
+  `retiredLegacySessions`. It disables legacy admission and removes legacy
+  trajectory histories atomically; managed admission never invokes it implicitly.
+
+Managed snapshots include positive JavaScript-safe integer `generation` and
+`sequence`, in canonical order after `sessionId` and before optional `start`.
+The same sequence and frozen snapshot accompany the call and its result. They
+are included in the signed input digest. Admission's next sequence is not a
+reservation: concurrent calls using it cannot both claim different inputs.
+Re-admit to inspect the durable next sequence after interruption. Completed
+hooks compact into ordered verified reads and the latest exact result replay
+checkpoint; older compacted hooks cannot become new calls. Session retirement
+retains a monotonic issuance watermark instead of an ever-growing tombstone set.
+Legacy snapshots remain compatible until explicit migration. Never clear private
+journals to reset a generation or recover an unknown effect. These APIs require
+matching source SDK/sidecar releases; published older artifacts do not supply them.
+
 ## Built-in credential protection
 
 `matches_credentials_v1` compares a reviewed string field with the literal

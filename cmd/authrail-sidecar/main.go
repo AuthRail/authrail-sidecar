@@ -145,6 +145,9 @@ func main() {
 		}{synchronizer.Snapshot(), telemetry.Failures(), runtimeLogs.Dropped()})
 	})
 	if adapterToken != "" {
+		mux.Handle("POST /trajectory/sessions", telemetry.WrapHTTP("trajectory_admit", sidecar.TrajectorySessionHandler(synchronizer, adapterToken, false)))
+		mux.Handle("POST /trajectory/sessions/retire", telemetry.WrapHTTP("trajectory_retire", sidecar.TrajectorySessionHandler(synchronizer, adapterToken, true)))
+		mux.Handle("POST /trajectory/sessions/migrate-legacy", telemetry.WrapHTTP("trajectory_migrate_legacy", sidecar.TrajectoryLegacyMigrationHandler(synchronizer, adapterToken)))
 		mux.Handle("POST /evaluate", telemetry.WrapHTTP("evaluate",
 			sidecar.EvaluationHandler(synchronizer, adapterToken, telemetry)))
 		mux.Handle("GET /guard-requirements", telemetry.WrapHTTP("guard_requirements",

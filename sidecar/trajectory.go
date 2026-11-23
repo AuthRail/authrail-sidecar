@@ -10,6 +10,8 @@ var trajectoryFieldPattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,79}$`)
 
 type TrajectorySnapshot struct {
 	SessionID                    string         `json:"sessionId"`
+	Generation                   uint64         `json:"generation,omitempty"`
+	Sequence                     uint64         `json:"sequence,omitempty"`
 	Start                        bool           `json:"start,omitempty"`
 	Complete                     bool           `json:"complete"`
 	PriorReadOperationVersionIDs []string       `json:"priorReadOperationVersionIds"`
@@ -20,6 +22,9 @@ type TrajectorySnapshot struct {
 func validTrajectory(snapshot *TrajectorySnapshot, sessionID string) bool {
 	if snapshot == nil {
 		return true
+	}
+	if (snapshot.Generation == 0) != (snapshot.Sequence == 0) || snapshot.Generation > maxTrajectoryCounter || snapshot.Sequence > maxTrajectoryCounter {
+		return false
 	}
 	if snapshot.SessionID != sessionID || !identityRefPattern.MatchString(snapshot.SessionID) ||
 		len(snapshot.PriorReadOperationVersionIDs) > 256 ||

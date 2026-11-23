@@ -32,6 +32,7 @@ func Run(ctx context.Context, args []string, output io.Writer) error {
 	noBrowser := flags.Bool("no-browser", false, "print the sign-in address without opening a browser")
 	listen := flags.String("listen", "127.0.0.1:7078", "private native sidecar listener")
 	runtimeMode := flags.String("runtime", "connection", "connection saves private settings; native runs beside a host application; docker starts a private container")
+	optionFlags := addNativeFlags(flags)
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -44,6 +45,16 @@ func Run(ctx context.Context, args []string, output io.Writer) error {
 	if *runtimeMode != "connection" && *runtimeMode != "docker" && *runtimeMode != "native" {
 		return errors.New("use --runtime connection, --runtime native or --runtime docker")
 	}
+	var options map[string]string
+	if *runtimeMode == "native" {
+		var err error
+		options, err = nativeInputs(os.Environ(), optionFlags)
+		if err != nil {
+			return err
+		}
+	} else if len(optionFlags) != 0 {
+		return errors.New("native options require --runtime native; configure an existing connection with installation configure")
+	}
 	c, err := newClient(*api)
 	if err != nil {
 		return err
@@ -52,39 +63,12 @@ func Run(ctx context.Context, args []string, output io.Writer) error {
 	// backend still bounds issued codes to sixty seconds and setup grants to ten minutes.
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
 	defer cancel()
-	page, err := c.browserURL(ctx)
-	if err != nil {
+	if err := c.authorizeBrowser(ctx, *noBrowser, nil, output); err != nil {
 		return err
 	}
-	verifier, state := randomValue(), randomValue()
-	challenge := sha256.Sum256([]byte(verifier))
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		return errors.New("cannot open the local sign-in callback")
+	if c.grant.Purpose != "initial_setup" {
+		return errors.New("initial setup needs its own browser confirmation")
 	}
-	callback := "http://" + listener.Addr().String() + "/runtime/setup/callback"
-	code := make(chan string, 1)
-	server := &http.Server{ReadHeaderTimeout: 3 * time.Second, WriteTimeout: 3 * time.Second, MaxHeaderBytes: 4096,
-		Handler: callbackHandler(callback, state, code)}
-	defer server.Close()
-	go func() { _ = server.Serve(listener) }()
-	query := url.Values{"redirectUri": {callback}, "state": {state},
-		"codeChallenge": {base64.RawURLEncoding.EncodeToString(challenge[:])}}
-	page.RawQuery = query.Encode()
-	fmt.Fprintln(output, "Sign in to AuthRail and choose the deployment for this application:")
-	fmt.Fprintln(output, page.String())
-	if !*noBrowser {
-		openBrowser(ctx, page.String())
-	}
-	select {
-	case value := <-code:
-		if err := c.exchange(ctx, value, verifier, callback); err != nil {
-			return err
-		}
-	case <-ctx.Done():
-		return errors.New("setup was cancelled or sign-in timed out; start setup again")
-	}
-	_ = server.Close()
 	connection, err := c.connection(ctx)
 	if err != nil {
 		return err
@@ -97,6 +81,14 @@ func Run(ctx context.Context, args []string, output io.Writer) error {
 		*directory = filepath.Join(base, "authrail", "deployments", connection.DeploymentID)
 	}
 	if err := checkConnection(*directory, c.origin, connection); err != nil {
+		return err
+	}
+	owned, err := installationLock(*directory)
+	if err != nil {
+		return err
+	}
+	defer owned.Close()
+	if err := checkReplacementStart(*directory); err != nil {
 		return err
 	}
 	key, err := prepareKey(*directory)
@@ -127,7 +119,17 @@ func Run(ctx context.Context, args []string, output io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err := c.registerCredential(ctx, token, key.Fingerprint); err != nil {
+	metadata, err := c.registerCredential(ctx, token, key.Fingerprint)
+	if err != nil {
+		return err
+	}
+	metadataRoot, err := privateRoot(*directory)
+	if err != nil {
+		return err
+	}
+	err = saveCredentialMetadata(metadataRoot, metadata)
+	metadataRoot.Close()
+	if err != nil {
 		return err
 	}
 	if err := saveBindings(*directory, connection, output); err != nil {
@@ -136,8 +138,9 @@ func Run(ctx context.Context, args []string, output io.Writer) error {
 	fmt.Fprintln(output, "Application key registered. Private connection files saved in:")
 	fmt.Fprintln(output, *directory)
 	fmt.Fprintln(output, "Deployment and adapter credentials saved privately.")
+	owned.Close()
 	if *runtimeMode == "native" {
-		return runNative(parentCtx, *directory, c.origin, *listen, connection, output)
+		return runNative(parentCtx, *directory, c.origin, *listen, connection, options, output)
 	}
 	if *runtimeMode == "docker" {
 		installation, err := dockerFor(*directory, c.origin, connection)
@@ -201,4 +204,44 @@ func openBrowser(ctx context.Context, address string) {
 	}
 	// The printed address remains usable when no desktop/browser is available.
 	_ = command.Run()
+}
+
+func (c *client) authorizeBrowser(ctx context.Context, noBrowser bool, extra url.Values, output io.Writer) error {
+	page, err := c.browserURL(ctx)
+	if err != nil {
+		return err
+	}
+	verifier, state := randomValue(), randomValue()
+	challenge := sha256.Sum256([]byte(verifier))
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return errors.New("cannot open the local sign-in callback")
+	}
+	callback := "http://" + listener.Addr().String() + "/runtime/setup/callback"
+	code := make(chan string, 1)
+	server := &http.Server{ReadHeaderTimeout: 3 * time.Second, WriteTimeout: 3 * time.Second, MaxHeaderBytes: 4096,
+		Handler: callbackHandler(callback, state, code)}
+	defer server.Close()
+	go func() { _ = server.Serve(listener) }()
+	query := url.Values{"redirectUri": {callback}, "state": {state},
+		"codeChallenge": {base64.RawURLEncoding.EncodeToString(challenge[:])}}
+	for name, values := range extra {
+		query[name] = values
+	}
+	page.RawQuery = query.Encode()
+	fmt.Fprintln(output, "Sign in to AuthRail and choose the deployment for this application:")
+	fmt.Fprintln(output, page.String())
+	if !noBrowser {
+		openBrowser(ctx, page.String())
+	}
+	select {
+	case value := <-code:
+		if err := c.exchange(ctx, value, verifier, callback); err != nil {
+			return err
+		}
+	case <-ctx.Done():
+		return errors.New("setup was cancelled or sign-in timed out; start setup again")
+	}
+	_ = server.Close()
+	return nil
 }
