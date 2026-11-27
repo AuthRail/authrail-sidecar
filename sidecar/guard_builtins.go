@@ -75,6 +75,10 @@ func collectDisclosureProtections(raw json.RawMessage, depth int, nodes *int) ([
 	}
 	fields := []disclosureProtection{}
 	switch node.Kind {
+	case "always":
+		if !validAlwaysCondition(raw) {
+			return nil, errors.New("invalid Guard condition")
+		}
 	case "all", "any":
 		if len(node.Conditions) < 1 || len(node.Conditions) > 16 {
 			return nil, errors.New("invalid Guard condition")

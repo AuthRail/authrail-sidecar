@@ -458,6 +458,11 @@ func evaluateCondition(raw json.RawMessage, args, result map[string]any, attribu
 		return false, nil, err
 	}
 	switch node.Kind {
+	case "always":
+		if !validAlwaysCondition(raw) {
+			return false, nil, errors.New("action condition is invalid")
+		}
+		return true, nil, nil
 	case "all", "any":
 		if len(node.Conditions) == 0 || len(node.Conditions) > 16 {
 			return false, nil, errors.New("condition is invalid")
@@ -717,4 +722,14 @@ func (s *Synchronizer) checkExpectedBundle(expected *ExpectedBundle) error {
 		return errConfigurationChanged
 	}
 	return nil
+}
+
+// Action-level rules remain scoped by their signed Rail binding, not a fabricated input field.
+func validAlwaysCondition(raw json.RawMessage) bool {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil || len(fields) != 1 {
+		return false
+	}
+	var kind string
+	return json.Unmarshal(fields["kind"], &kind) == nil && kind == "always"
 }

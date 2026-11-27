@@ -138,6 +138,14 @@ Legacy snapshots remain compatible until explicit migration. Never clear private
 journals to reset a generation or recover an unknown effect. These APIs require
 matching source SDK/sidecar releases; published older artifacts do not supply them.
 
+## Action-level conditions
+
+A condition of exactly `{"kind":"always"}` matches without reading request or
+result fields. It expresses a Policy decision for the exact Operation Version
+bound to that Rail. Other condition properties are invalid. It does not broaden
+signed bundle authority, bypass permissions, or override denial or approval
+rules. SDKs continue to transport signed rules to the sidecar for evaluation.
+
 ## Built-in credential protection
 
 `matches_credentials_v1` compares a reviewed string field with the literal
