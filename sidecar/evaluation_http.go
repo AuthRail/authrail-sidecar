@@ -117,6 +117,13 @@ func EvaluationHandler(syncer *Synchronizer, adapterToken string, telemetry ...*
 			evaluation.ApprovalRequestID = retained.ApprovalRequestID
 			evaluation.CertificateID = retained.CertificateID
 			evaluation.ReportReplayed = &retained.Replayed
+			// The server may restrict an allowed operation using the application's
+			// human-confirmation preference. The retained, signed Rail report above
+			// stays unchanged; this gate can never relax a Rail decision.
+			if retained.ApprovalRequired && evaluation.Outcome == "allow" {
+				evaluation.Outcome = "approval_required"
+				evaluation.ReasonCodes = append(evaluation.ReasonCodes, "application_confirmation_required")
+			}
 		} else {
 			evaluation.RecordingStatus = status
 		}

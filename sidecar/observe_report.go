@@ -16,6 +16,7 @@ type retainedObserve struct {
 	ActionID          string  `json:"actionId"`
 	CertificateID     string  `json:"certificateId"`
 	ApprovalRequestID *string `json:"approvalRequestId"`
+	ApprovalRequired  bool    `json:"approvalRequired,omitempty"`
 	Replayed          bool    `json:"replayed"`
 }
 
@@ -143,6 +144,7 @@ func (s *Synchronizer) sendObserve(ctx context.Context, entry queuedObserve) (re
 	if err := decodeControlPlaneResponse(response.Body, 4096, &retained); err != nil ||
 		!uuidPattern.MatchString(retained.ActionID) ||
 		!uuidPattern.MatchString(retained.CertificateID) ||
+		(retained.ApprovalRequired && retained.ApprovalRequestID == nil) ||
 		(retained.ApprovalRequestID != nil &&
 			!uuidPattern.MatchString(*retained.ApprovalRequestID)) {
 		return retainedObserve{}, errors.New("control plane receipt is invalid")

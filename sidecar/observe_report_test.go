@@ -18,6 +18,71 @@ import (
 	"time"
 )
 
+func TestApplicationConfirmationRestrictsOnlyAllowedRailDecision(t *testing.T) {
+	for _, test := range []struct {
+		name, railOutcome, arguments, approvalID, expectedOutcome, recording string
+		required                                                             bool
+	}{
+		{"manual", "allow", `{"amount":50}`, decisionRequestID, "approval_required", "retained", true},
+		{"automatic", "allow", `{"amount":50}`, "", "allow", "retained", false},
+		{"denied", "deny", `{"amount":50}`, decisionRequestID, "deny", "retained", true},
+		{"missing-context", "allow", `{}`, decisionRequestID, "additional_context_required", "retained", true},
+		{"missing-approval", "allow", `{"amount":50}`, "", "allow", "queued", true},
+		{"invalid-approval", "allow", `{"amount":50}`, "not-an-id", "allow", "queued", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			policy := decisionRail("00000000-0000-4000-8000-000000000012",
+				"00000000-0000-4000-8000-000000000013", "policy", []map[string]any{{
+					"id": "bounded", "when": decisionCondition("lte", 100), "outcome": test.railOutcome}})
+			syncer := decisionSynchronizerMode(t, []map[string]any{policy}, "enforce")
+			value := call(50)
+			value.Arguments = json.RawMessage(test.arguments)
+			local, err := syncer.Evaluate(value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body struct {
+					Report struct {
+						Evaluation Evaluation `json:"evaluation"`
+					} `json:"report"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+				}
+				if body.Report.Evaluation.Outcome != local.Outcome {
+					t.Errorf("application preference changed signed Rail report: %s", body.Report.Evaluation.Outcome)
+				}
+				response := map[string]any{"actionId": "00000000-0000-4000-8000-000000000020",
+					"certificateId": "00000000-0000-4000-8000-000000000021", "replayed": false,
+					"approvalRequired": test.required}
+				if test.approvalID != "" {
+					response["approvalRequestId"] = test.approvalID
+				}
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(response)
+			}))
+			defer server.Close()
+			syncer.options.ControlPlaneURL, syncer.options.Token, syncer.options.Client = server.URL, "deployment-secret", server.Client()
+			encoded, _ := json.Marshal(signedCall(t, syncer, value, "manual-test"))
+			request := httptest.NewRequest(http.MethodPost, "/evaluate", bytes.NewReader(encoded))
+			request.Header.Set("Authorization", "Bearer "+strings.Repeat("a", 32))
+			request.Header.Set("Idempotency-Key", "manual-test")
+			response := httptest.NewRecorder()
+			EvaluationHandler(syncer, strings.Repeat("a", 32)).ServeHTTP(response, request)
+			var decision Evaluation
+			if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &decision) != nil ||
+				decision.Outcome != test.expectedOutcome || decision.RecordingStatus != test.recording {
+				t.Fatalf("unexpected returned authority: HTTP %d %+v", response.Code, decision)
+			}
+			if test.expectedOutcome == "approval_required" && (decision.ApprovalRequestID == nil ||
+				*decision.ApprovalRequestID != decisionRequestID || !strings.Contains(strings.Join(decision.ReasonCodes, ","), "application_confirmation_required")) {
+				t.Fatal("manual confirmation lost its exact approval identity or reason")
+			}
+		})
+	}
+}
+
 func TestClosedKeyReportBecomesVisibleLocalGap(t *testing.T) {
 	syncer := decisionSynchronizer(t, nil)
 	entry := queuedObserve{ActionKey: "closed-key", Phase: "tool_call",
