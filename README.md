@@ -4,10 +4,14 @@
 
 # AuthRail Sidecar
 
-AuthRail helps organisations control what connected AI agents may do and
-understand what happened when they acted. Teams publish rules, review sensitive
-requests and connect the resulting records to their policies and compliance
-proof.
+AuthRail helps organisations understand, govern and control what their AI systems do.
+Gain visibility into AI operations, define rules using organisational policies,
+control which actions AI systems can take, and require human approval for sensitive
+decisions.
+
+**AuthRail sidecar for AI governance and runtime authorization.** Evaluates
+published Rails to determine whether an AI system’s action is allowed, denied or
+requires human approval.
 
 The **sidecar** is a small program you run beside an application to check those
 rules. For example, when an agent asks for a refund, your application uses the
