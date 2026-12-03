@@ -1,35 +1,41 @@
 # Releasing
 
-This guide is for maintainers. Public setup remains in the README. The initial
-release version is **0.1.0**. Its native archives are available in the public
-[GitHub release](https://github.com/AuthRail/authrail-sidecar/releases/tag/v0.1.0).
+This guide is for maintainers. Public setup remains in the README. `VERSION` owns
+the distribution version. Update it in the release commit before pushing `main`.
 Preparing another release does not publish it.
 
 ## Check a candidate
 
-After the release preparation has merged, run the **Release** workflow from
-`main`, with version `0.1.0` and **publish unchecked**:
+A push to `main` runs CI once, including native distributions and container
+integration checks. Pull requests do not start CI. After that exact commit passes,
+run the **Release** workflow from `main`, using its `VERSION` and **publish
+unchecked**:
 
 ```sh
-gh workflow run release.yml --ref main -f version=0.1.0 -F publish=false
+gh workflow run release.yml --ref main -f version=0.2.0 -F publish=false
 ```
 
-The workflow runs CI, builds the distributions and retains reviewable artifacts
-for 14 days. Open its run in Actions, check every job, and download the artifacts.
+CI retains the verified distributions for 14 days. Release requires a successful
+`main` push CI run for the exact source commit and downloads its artifacts. It
+checks their checksums and version/revision identity without rerunning CI or
+rebuilding. A failed, pending or missing CI run cannot supply a release. Expired
+artifacts require rerunning all jobs in the original push CI, not rebuilding in
+Release. Artifact names include the CI attempt; a release cannot mix artifacts
+from different attempts.
 These artifacts are temporary review downloads, not public releases.
 
 ## Before publishing
 
 Complete the connected release checks, confirm the exact main commit and tested
 sidecar/SDK combination, and obtain the owner's release approval. Create only
-that approved `v0.1.0` tag; never move a published tag. The publish workflow
+that approved version tag; never move a published tag. The publish workflow
 requires the tag to point to the exact main commit being run. An intervening
 main commit requires reviewing the release identity again.
 
 Keep the GitHub publishing environment restricted to `main`. It has no required
 reviewer or waiting period. An explicit Release workflow run with **publish
-checked** proceeds to publication after CI succeeds. A pull request, ordinary
-push or check-only run cannot publish.
+checked** publishes the artifacts from the successful push CI run. A pull request,
+ordinary push or check-only run cannot publish.
 
 ## Sidecar setup
 
@@ -37,7 +43,7 @@ Use GitHub environment **release**. The approved registry is
 `ghcr.io/authrail/authrail-sidecar`. Publishing uses the repository's short-lived
 GitHub token with package-write permission, not a stored registry password.
 
-The candidate run builds native archives for Linux/macOS, amd64/arm64, and Docker
+Push CI builds native archives for Linux/macOS, amd64/arm64, and Docker
 images for Linux amd64/arm64. Native runtime/restart tests run on the CI host
 platforms; the additional native targets are cross-compiled. Both container
 architectures run the container checks, with arm64 emulation on the hosted runner.

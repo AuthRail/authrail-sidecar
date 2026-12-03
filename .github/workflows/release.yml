@@ -16,6 +16,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: release
@@ -29,6 +30,8 @@ jobs:
     outputs:
       sha: ${{ steps.verify.outputs.sha }}
       version: ${{ steps.verify.outputs.version }}
+      ci-run-id: ${{ steps.ci.outputs.run-id }}
+      ci-run-attempt: ${{ steps.ci.outputs.run-attempt }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -44,10 +47,12 @@ jobs:
           PUBLISH: ${{ inputs.publish }}
         run: |
           python - <<'PYCODE'
-          import json, os, re, subprocess
+          import os, re, subprocess
           version = os.environ['RELEASE_VERSION']
           if not re.fullmatch(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)', version):
               raise SystemExit('Use an exact MAJOR.MINOR.PATCH version.')
+          if open('VERSION').read().strip() != version:
+              raise SystemExit('The release version must match VERSION in the verified commit.')
           assert 'module github.com/AuthRail/authrail-sidecar' in open('go.mod').read()
           sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
           subprocess.run(['git', 'merge-base', '--is-ancestor', sha, 'origin/main'], check=True)
@@ -58,138 +63,88 @@ jobs:
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               output.write(f'sha={sha}\nversion={version}\n')
           PYCODE
-
-  checks:
-    needs: prepare
-    uses: ./.github/workflows/ci.yml
-
-  native:
-    needs: [prepare, checks]
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [linux, darwin]
-        arch: [amd64, arm64]
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          ref: ${{ needs.prepare.outputs.sha }}
-          persist-credentials: false
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
-        with:
-          go-version-file: go.mod
-          cache-dependency-path: go.sum
-      - name: Package native binary with version and revision
+      - name: Require successful push verification for this exact main commit
+        id: ci
         env:
-          GOOS: ${{ matrix.os }}
-          GOARCH: ${{ matrix.arch }}
-          CGO_ENABLED: '0'
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: sh scripts/package.sh "$VERSION" "$RUNNER_TEMP/native"
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        with:
-          name: native-${{ matrix.os }}-${{ matrix.arch }}
-          path: |
-            ${{ runner.temp }}/native/*.tar.gz
-            ${{ runner.temp }}/native/*.sha256
-          if-no-files-found: error
-          retention-days: 14
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERIFIED_SHA: ${{ steps.verify.outputs.sha }}
+        run: |
+          set -Eeuo pipefail
+          run=$(gh api --method GET "repos/$GH_REPO/actions/workflows/ci.yml/runs" \
+            -f event=push -f branch=main -f head_sha="$VERIFIED_SHA" -f per_page=100 \
+            --jq '.workflow_runs | sort_by(.run_number) | last')
+          if ! jq -e --arg sha "$VERIFIED_SHA" --arg repo "$GH_REPO" \
+            '. != null and .event == "push" and .head_branch == "main" and .head_sha == $sha and .head_repository.full_name == $repo and .status == "completed" and .conclusion == "success"' <<<"$run" >/dev/null; then
+            echo "The latest push CI run for this exact main commit must finish successfully before release." >&2
+            exit 1
+          fi
+          echo "run-id=$(jq -r .id <<<"$run")" >> "$GITHUB_OUTPUT"
+          echo "run-attempt=$(jq -r .run_attempt <<<"$run")" >> "$GITHUB_OUTPUT"
 
-  image:
-    needs: [prepare, checks]
+  verify-artifacts:
+    needs: prepare
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [amd64, arm64]
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          ref: ${{ needs.prepare.outputs.sha }}
-          path: authrail-sidecar
-          persist-credentials: false
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          repository: AuthRail/authrail-sdk-node
-          ref: f9d6e01ebfc4fa4f34c40102bb35d706b56803f4
-          path: authrail-sdk-node
-          persist-credentials: false
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          repository: AuthRail/authrail-sdk-go
-          ref: cec1b80097c7a1e9b3f86b45c9556811f4adabec
-          path: authrail-sdk-go
-          persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: '22'
-          cache: npm
-          cache-dependency-path: authrail-sdk-node/package-lock.json
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
-        with:
-          go-version: '1.26.x'
-          cache: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: '3.11'
-      - run: npm ci && npm run build
-        working-directory: authrail-sdk-node
-      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
-        with:
-          platforms: arm64
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        with:
-          context: authrail-sidecar
-          platforms: linux/${{ matrix.arch }}
-          load: true
-          push: false
-          tags: authrail-sidecar:candidate
-          build-args: |
-            VERSION=${{ needs.prepare.outputs.version }}
-            REVISION=${{ needs.prepare.outputs.sha }}
-      - name: Verify distribution identity and run container integration
+          path: artifacts
+          pattern: '{native-*,image-*}-attempt${{ needs.prepare.outputs.ci-run-attempt }}'
+          run-id: ${{ needs.prepare.outputs.ci-run-id }}
+          github-token: ${{ github.token }}
+      - name: Verify saved artifact identity and checksums
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
           REVISION: ${{ needs.prepare.outputs.sha }}
-          ARCH: ${{ matrix.arch }}
-        working-directory: authrail-sidecar
+          CI_ATTEMPT: ${{ needs.prepare.outputs.ci-run-attempt }}
         run: |
-          docker run --rm authrail-sidecar:candidate --version > "$RUNNER_TEMP/version.json"
-          python -c 'import json, os; v=json.load(open(os.environ["RUNNER_TEMP"]+"/version.json")); assert v["version"] == os.environ["VERSION"]; assert v["revision"] == os.environ["REVISION"]'
-          docker pull --platform "linux/$ARCH" node:22-slim
-          python scripts/docker-smoke.py authrail-sidecar:candidate
-          python scripts/docker-sdk-smoke.py authrail-sidecar:candidate
-      - name: Preserve the tested image
-        run: |
-          mkdir image
-          docker save authrail-sidecar:candidate | gzip > image/image.tar.gz
-          cd image
-          sha256sum image.tar.gz > SHA256SUMS
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        with:
-          name: image-${{ matrix.arch }}
-          path: image/
-          if-no-files-found: error
-          retention-days: 14
+          set -Eeuo pipefail
+          for os in linux darwin; do
+            for arch in amd64 arm64; do
+              directory="artifacts/native-$os-$arch-attempt$CI_ATTEMPT"
+              (cd "$directory" && sha256sum -c ./*.sha256)
+            done
+          done
+          python3 - <<'PYCODE'
+          import glob, json, os, tarfile
+          version, revision, attempt = os.environ['VERSION'], os.environ['REVISION'], os.environ['CI_ATTEMPT']
+          for platform in ('linux', 'darwin'):
+              for arch in ('amd64', 'arm64'):
+                  archives = glob.glob(f'artifacts/native-{platform}-{arch}-attempt{attempt}/*.tar.gz')
+                  if len(archives) != 1:
+                      raise SystemExit('Expected one checked native archive per target.')
+                  with tarfile.open(archives[0]) as archive:
+                      manifest = json.load(archive.extractfile(f'authrail-sidecar-{version}-{platform}-{arch}/manifest.json'))
+                  if (manifest['version'], manifest['revision'], manifest['os'], manifest['arch']) != (version, revision, platform, arch):
+                      raise SystemExit('Native archive identity does not match the verified commit.')
+          PYCODE
+          for arch in amd64 arm64; do
+            (cd "artifacts/image-$arch-attempt$CI_ATTEMPT" && sha256sum -c SHA256SUMS)
+            docker load -i "artifacts/image-$arch-attempt$CI_ATTEMPT/image.tar.gz"
+            test "$(docker image inspect authrail-sidecar:candidate --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" = "$REVISION"
+            test "$(docker image inspect authrail-sidecar:candidate --format '{{ index .Config.Labels "org.opencontainers.image.version" }}')" = "$VERSION"
+            test "$(docker image inspect authrail-sidecar:candidate --format '{{ .Architecture }}')" = "$arch"
+            test "$(docker image inspect authrail-sidecar:candidate --format '{{ .Os }}')" = linux
+          done
 
   publish:
     if: inputs.publish
-    needs: [prepare, native, image]
+    needs: [prepare, verify-artifacts]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: release
     permissions:
       contents: write
       packages: write
+      actions: read
     steps:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           path: artifacts
-          pattern: '{native-*,image-*}'
+          pattern: '{native-*,image-*}-attempt${{ needs.prepare.outputs.ci-run-attempt }}'
+          run-id: ${{ needs.prepare.outputs.ci-run-id }}
+          github-token: ${{ github.token }}
       - name: Publish the tested images and native archives
         env:
           GH_TOKEN: ${{ github.token }}
@@ -197,6 +152,7 @@ jobs:
           REGISTRY_USER: ${{ github.actor }}
           VERSION: ${{ needs.prepare.outputs.version }}
           REVISION: ${{ needs.prepare.outputs.sha }}
+          CI_ATTEMPT: ${{ needs.prepare.outputs.ci-run-attempt }}
         run: |
           set -eu
           image=ghcr.io/authrail/authrail-sidecar
@@ -211,10 +167,12 @@ jobs:
             (cd "$directory" && sha256sum -c ./*.sha256)
           done
           for arch in amd64 arm64; do
-            (cd "artifacts/image-$arch" && sha256sum -c SHA256SUMS)
-            docker load -i "artifacts/image-$arch/image.tar.gz"
+            (cd "artifacts/image-$arch-attempt$CI_ATTEMPT" && sha256sum -c SHA256SUMS)
+            docker load -i "artifacts/image-$arch-attempt$CI_ATTEMPT/image.tar.gz"
             test "$(docker image inspect authrail-sidecar:candidate --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" = "$REVISION"
             test "$(docker image inspect authrail-sidecar:candidate --format '{{ index .Config.Labels "org.opencontainers.image.version" }}')" = "$VERSION"
+            test "$(docker image inspect authrail-sidecar:candidate --format '{{ .Architecture }}')" = "$arch"
+            test "$(docker image inspect authrail-sidecar:candidate --format '{{ .Os }}')" = linux
             docker tag authrail-sidecar:candidate "$image:$VERSION-$arch"
             docker push "$image:$VERSION-$arch"
           done

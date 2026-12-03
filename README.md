@@ -505,8 +505,11 @@ Sidecar CI checks native builds on Linux and macOS, race tests, signed protocol
 compatibility with pinned Node/Go/Python SDKs, and the Docker image. Disposable
 container checks cover private networking, restart state and protected SDK
 callbacks. These checks use local fixtures, not customer deployments or provider
-credentials. The separate Release workflow publishes versioned native archives and images
-when its publication option is selected. The published images can be read anonymously; retain the exact reviewed digest.
+credentials. Push CI retains the tested native archives and images for 14 days.
+Pull requests do not start a second CI run. The separate Release workflow requires successful
+push CI for the exact main commit and publishes those saved artifacts when its
+publication option is selected; it does not rerun checks or rebuild. The published
+images can be read anonymously; retain the exact reviewed digest.
 A released image does not deploy the AuthRail API or establish application coverage.
 
 Maintainers: see [Releasing](RELEASING.md) for checked artifacts and publication setup.
