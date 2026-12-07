@@ -95,32 +95,21 @@ executor makes that deployment advisory, even when these tests pass.
 | Go adapter | Observe and Enforce; Observe remains advisory. | `go test ./...`, signed sidecar checks and the application's protected function or handler. |
 | Private sidecar state | Main state format 1 plus separately versioned report, trajectory and gap journals. Current source can write trajectory format 2; older published Runtimes accept format 1. | Preserve the entire state set and verify every journal's read/write compatibility, not only the executable's `stateFormat` field. |
 
-## Guided Docker version transitions in repository source
+## ENV connection and version changes in current source
 
-Current source adds explicit `installation upgrade` and `installation rollback`
-commands. These are not features of released setup 0.2.0. The approved catalogue
-currently contains only the guided Runtime identity above, so upgrade reports
-that it is already current; rollback requires an exact retained approved
-predecessor. No new target digest or production upgrade pair has been selected.
+Current source removes the interactive installer command family. It resolves
+identity through authenticated `GET /runtime/deployment/connection` and retains
+that API origin, deployment and signing trust in a private `.connection.json` file
+beside the runtime state. This API contract is required for first startup and
+credential replacement. Existing bindings never silently adopt a different
+origin, deployment or signing key. Explicit organisation/deployment environment
+values remain optional assertions for operator integrations; they are not required
+customer setup inputs.
 
-A future installer must retain historical approved artifact identities and
-declare the exact target's journal read/write compatibility. The owner pauses
-the protected application and acknowledges `--application-paused`. Under the
-private installation lock, the command verifies the target build, owned container
-and volumes, confirms stop, and inspects actual retained formats and sequence
-floor. A private transition journal permits resuming uncertain container changes.
-The old stopped container remains retained; the target uses the same state and
-credential volumes without rewriting their contents. Receipt promotion precedes
-controlled target start. The application owner must recreate/rejoin its executor
-to the new network namespace before resuming requests.
-
-Rollback uses only the exact retained predecessor and the latest state. It is
-refused if that image cannot read either the actual journal formats or every
-format the target may already have written. It never restores older queues,
-credentials or a lower sequence floor. Interrupted credential replacement blocks
-version transitions, and interrupted version transitions block other installation
-changes until resumed. Focused command fixtures establish source recovery behavior;
-they do not establish published target availability or a real installed upgrade.
+Keep the complete private state set through a version change, including connection,
+report, trajectory and recording-gap journals. A source push does not update any
+previously published native archive, container or SDK. Use a reviewed compatible
+binary/image and the same latest state; do not roll state or credentials back.
 
 ## Verify the application's coverage
 

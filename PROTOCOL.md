@@ -8,6 +8,23 @@ and reviews every path by which the agent could reach the provider. An
 unprotected equivalent path is bypass exposure, regardless of a healthy
 sidecar or a passing conformance test.
 
+## Deployment connection
+
+At first startup, the sidecar sends its deployment Bearer credential to
+`GET /runtime/deployment/connection` at the operator-configured HTTPS API origin.
+The authenticated response contains `deployment.organisationId`,
+`deployment.deploymentId` and `trustedSigningKeys` with SHA-256 SPKI fingerprints.
+The sidecar bounds and validates the complete response and refuses redirects.
+It never derives signing trust from a downloaded Rail bundle.
+
+The private connection file binds the API origin, resolved identity and trusted
+pins to that instance's retained state. It stores a credential digest, never the
+token. An unchanged credential can restart with the cached binding; a replacement
+requires live authentication to the same deployment. Signing pins remain unchanged
+unless the operator explicitly supplies reviewed pins. A normal configuration sync
+still checks current credential authority, signed bundle audience, sequence,
+activation and expiry. Cached identity never grants execution permission by itself.
+
 ## Call and result checks
 
 `POST /evaluate` requires `Authorization: Bearer <adapter token>`, a stable

@@ -1,24 +1,16 @@
 # Operator-managed Docker installation
 
-For a new application, use the [released guided Docker setup](https://docs.authrail.io/docs/docker).
-It downloads a pinned prebuilt image, saves credentials privately and checks the
-selected deployment without a source build or host Go compiler.
+This recipe runs the current source using environment configuration and mounted
+secrets. No interactive installer or browser sign-in is needed. Your AuthRail API
+must provide the deployment connection endpoint described in the root
+[protocol reference](../PROTOCOL.md#deployment-connection). Previously published
+0.2.0 images predate this flow; do not substitute them for this source build.
 
-Use this recipe when your team builds a source revision or maintains its own
-Compose installation. The sidecar runs beside the protected application, while
-AuthRail supplies its Rails and stores the reports. Before continuing,
-[prepare the deployment](../README.md#prepare-one-action) and obtain its API
-address from the installation administrator. Your application will also need
-the SDK wrapper and a review of other routes to its tools and credentials.
-
-If you prefer a published image, the `0.2.0` image is
-`ghcr.io/authrail/authrail-sidecar@sha256:5ca550de03a591c42d490374229bca57980b3e000b7b86bb3366174b317b48b4`
-for Linux amd64/arm64. Released setup executable 0.2.0 instead pins the earlier
-Runtime image `sha256:cb6e60475146ead55bcec56d5da14fcc75e2bf7e776b584b01ace5426a5356f4`
-(internal version 0.1.0). The setup executable and running Runtime have
-separate versions. Check [compatibility](https://docs.authrail.io/docs/compatibility)
-before choosing one, especially if the Rails you want to use require newer
-SDK or Runtime features.
+The sidecar runs beside the protected application. AuthRail supplies signed Rails
+and retains reports. Prepare a named deployment in Agents, select published Rails,
+choose Observe or Enforce, create its deployment token and register the application's
+public signing key. The application keeps its private signing key and provider
+credentials. Obtain the API address from your administrator.
 
 The main recipe below builds **a local image from source**, then starts its
 container. Docker compiles Go inside a temporary build stage; you do not run
@@ -51,16 +43,15 @@ and a 15-second stop grace period (the process allows five seconds for shutdown)
 
 ## 2. Prepare your AuthRail settings and private files
 
-Use an existing Observe deployment and copy its organisation ID, deployment
-ID and AuthRail signing-key fingerprint from the authenticated workspace. The
-sidecar needs that deployment’s credential and the public key registered for
-the application. The application keeps its private key and business-provider
-credentials. The [identity guide](https://docs.authrail.io/docs/identity) explains
-manual provisioning and the purpose of each credential.
+The sidecar needs the deployment token and the public key registered for the
+application. The token determines the organisation and deployment; there are no
+separate identity values to enter. On first startup, the sidecar verifies your
+configured API's HTTPS connection and retains its signing trust privately.
+The application keeps its private key and business-provider credentials.
 
-If you already used guided setup, plan a migration before replacing it with
-this Compose project. It has its own state and credentials, which need to be
-preserved through that change.
+Preserve any existing state and credentials when changing deployment tooling.
+This Compose project must not replace a previous sidecar's storage with a blank
+volume while requests or reports remain unresolved.
 
 Your operator prepares three private files outside the checkout: the deployment
 token, a separate random adapter token of at least 32 characters, and the
@@ -75,14 +66,10 @@ Keep access limited to the required user rather than making files world-readable
 and keep credentials out of build arguments and image layers.
 
 Set these shell variables to the paths and non-secret setup values. Replace
-all placeholders; the API origin comes from your AuthRail installation, and
-the IDs/fingerprint come from its deployment setup:
+all placeholders; the API origin comes from your AuthRail administrator:
 
 ```sh
 export AUTHRAIL_CONTROL_PLANE_URL=https://your-authrail-api.example.com
-export AUTHRAIL_ORGANISATION_ID=YOUR_ORGANISATION_ID
-export AUTHRAIL_DEPLOYMENT_ID=YOUR_DEPLOYMENT_ID
-export AUTHRAIL_TRUSTED_KEY_SHA256=YOUR_VERIFIED_SIGNING_KEY_FINGERPRINT
 export AUTHRAIL_DEPLOYMENT_TOKEN_PATH=/private/runtime/deployment-token
 export AUTHRAIL_ADAPTER_TOKEN_PATH=/private/runtime/adapter-token
 export AUTHRAIL_EXECUTOR_PUBLIC_KEY_PATH=/private/runtime/executor-public.pem
@@ -120,24 +107,10 @@ To rebuild changed source and recreate the container deliberately, use
 `docker compose -p authrail-runtime -f docker/compose.yaml up -d --build`, then
 recreate any executor sharing its network namespace as explained below.
 
-Run these commands from the repository root. The placeholders must be replaced
-with actual setup values. The default image tag for this source recipe is
-`authrail-sidecar:development`. To use a reviewed published image instead of building,
-set an immutable digest and explicitly skip the Compose build:
-
-```sh
-export AUTHRAIL_SIDECAR_IMAGE=ghcr.io/authrail/authrail-sidecar@sha256:5ca550de03a591c42d490374229bca57980b3e000b7b86bb3366174b317b48b4
-docker pull "$AUTHRAIL_SIDECAR_IMAGE"
-docker compose -p authrail-runtime -f docker/compose.yaml up -d --no-build
-```
-
-Keep the selected image compatible with your SDK, API and required Rails. Do not
-apply a source-only requirement to an older image. To build a labelled source
-image separately:
-
-```sh
-docker build --build-arg VERSION=YOUR_VERSION --build-arg REVISION=YOUR_REVISION -t authrail-sidecar:YOUR_VERSION .
-```
+Run these commands from the repository root. The default local image tag is
+`authrail-sidecar:development`. If you maintain a reviewed compatible registry
+image instead, set `AUTHRAIL_SIDECAR_IMAGE` to its immutable digest and use
+`up -d --no-build`. A source push does not publish an updated image.
 
 Run `python3 scripts/docker-smoke.py` after building to verify the image using
 disposable `authrail-package-*` containers and a volume. The check requires the
@@ -215,7 +188,7 @@ its private Compose DNS address. No provider credentials belong in the sidecar.
 ## Restart, offline recovery and upgrades
 
 The named volume stores the **entire** `/var/lib/authrail` directory, including
-`state.json`, rollback sequence floor, lock, observation queue, trajectory ledger
+`state.json`, connection binding, rollback sequence floor, lock, observation queue, trajectory ledger
 and recording-gap archives. The same volume and credentials must accompany a
 restart. File secrets remain in their protected host locations, mounted read-only.
 Never use `docker compose down -v`, anonymous replacement volumes, a blank state

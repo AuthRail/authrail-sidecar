@@ -23,6 +23,14 @@ func TestCleanBinaryRestartPreservesSequence(t *testing.T) {
 	var sequence atomic.Int64
 	sequence.Store(1)
 	controlPlane := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/runtime/deployment/connection" {
+			if r.Header.Get("Authorization") != "Bearer isolated-deployment-token" {
+				w.WriteHeader(401)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"deployment": map[string]string{"organisationId": organisationID, "deploymentId": deploymentID}, "trustedSigningKeys": []map[string]string{{"sha256": strings.Repeat("a", 64)}}})
+			return
+		}
 		if r.URL.Path == "/runtime/deployment/configuration" {
 			if r.Header.Get("Authorization") != "Bearer isolated-deployment-token" {
 				w.WriteHeader(401)
@@ -65,6 +73,12 @@ func TestCleanBinaryRestartPreservesSequence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("package version: %v", err)
 	}
+	for _, retired := range []string{"setup", "installation"} {
+		output, err := exec.Command(binary, retired).CombinedOutput()
+		if err == nil || !strings.Contains(string(output), "unknown command") {
+			t.Fatalf("retired %s command is still available: %v %s", retired, err, output)
+		}
+	}
 	manifestBytes, err := os.ReadFile(filepath.Join(installRoot, name, "manifest.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -94,9 +108,6 @@ func TestCleanBinaryRestartPreservesSequence(t *testing.T) {
 	environment := append(os.Environ(),
 		"AUTHRAIL_CONTROL_PLANE_URL="+controlPlane.URL,
 		"AUTHRAIL_DEPLOYMENT_TOKEN=isolated-deployment-token",
-		"AUTHRAIL_ORGANISATION_ID="+organisationID,
-		"AUTHRAIL_DEPLOYMENT_ID="+deploymentID,
-		"AUTHRAIL_TRUSTED_KEY_SHA256="+strings.Repeat("a", 64),
 		"AUTHRAIL_STATE_FILE="+stateFile,
 		"AUTHRAIL_HEALTH_ADDR="+address,
 		"AUTHRAIL_SYNC_INTERVAL=1s")

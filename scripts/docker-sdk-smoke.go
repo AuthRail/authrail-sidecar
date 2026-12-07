@@ -76,6 +76,8 @@ func main() {
 		mutex.Lock()
 		defer mutex.Unlock()
 		switch r.URL.Path {
+		case "/runtime/deployment/connection":
+			respond(w, 200, map[string]any{"deployment": map[string]string{"organisationId": organisationID, "deploymentId": deploymentID}, "trustedSigningKeys": []map[string]string{{"sha256": pin}}})
 		case "/runtime/deployment/configuration":
 			respond(w, 200, configuration)
 		case "/runtime/deployment/observations":

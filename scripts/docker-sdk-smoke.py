@@ -69,12 +69,10 @@ try:
                "--mount", "type=volume,src=" + volume + ",dst=/var/lib/authrail",
                "--mount", "type=bind,src=" + str(directory / "executor-public.pem") + ",dst=/run/executor-public.pem,readonly",
                "-e", "AUTHRAIL_CONTROL_PLANE_URL=" + configuration["controlPlaneUrl"],
-               "-e", "AUTHRAIL_TRUSTED_KEY_SHA256=" + configuration["pin"],
                "-e", "AUTHRAIL_DEPLOYMENT_TOKEN=isolated-deployment-token",
                "-e", "AUTHRAIL_ADAPTER_TOKEN=isolated-adapter-token-01234567890123456789",
                "-e", "AUTHRAIL_EXECUTOR_PUBLIC_KEY_FILE=/run/executor-public.pem",
-               "-e", "AUTHRAIL_ORGANISATION_ID=00000000-0000-4000-8000-000000000001",
-               "-e", "AUTHRAIL_DEPLOYMENT_ID=00000000-0000-4000-8000-000000000002", image)
+               image)
         status = docker("wait", runner).stdout.strip()
         logs = docker("logs", runner)
         print(logs.stdout, end="")

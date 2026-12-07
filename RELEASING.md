@@ -37,7 +37,7 @@ reviewer or waiting period. An explicit Release workflow run with **publish
 checked** publishes the artifacts from the successful push CI run. A pull request,
 ordinary push or check-only run cannot publish.
 
-## Sidecar setup
+## Sidecar distribution
 
 Use GitHub environment **release**. The approved registry is
 `ghcr.io/authrail/authrail-sidecar`. Publishing uses the repository's short-lived

@@ -13,7 +13,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/AuthRail/authrail-sidecar/internal/setup"
 	"github.com/AuthRail/authrail-sidecar/sidecar"
 )
 
@@ -22,22 +21,6 @@ var version = "development"
 var revision = "unknown"
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "installation" {
-		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		defer cancel()
-		if err := setup.Installation(ctx, os.Args[2:], os.Stdout); err != nil {
-			log.Fatal(err)
-		}
-		return
-	}
-	if len(os.Args) > 1 && os.Args[1] == "setup" {
-		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		defer cancel()
-		if err := setup.Run(ctx, os.Args[2:], os.Stdout); err != nil {
-			log.Fatal(err)
-		}
-		return
-	}
 	if len(os.Args) == 2 && os.Args[1] == "--version" {
 		if err := json.NewEncoder(os.Stdout).Encode(struct {
 			Version             string `json:"version"`
@@ -64,9 +47,12 @@ func main() {
 		log.Fatal(err)
 	}
 	defer stateLock.Close()
-	pins, err := sidecar.ParsePins(os.Getenv("AUTHRAIL_TRUSTED_KEY_SHA256"))
-	if err != nil {
-		log.Fatal(err)
+	var pins map[string]struct{}
+	if configured := os.Getenv("AUTHRAIL_TRUSTED_KEY_SHA256"); configured != "" {
+		pins, err = sidecar.ParsePins(configured)
+		if err != nil {
+			log.Fatal(err)
+		}
 	}
 	adapterToken := os.Getenv("AUTHRAIL_ADAPTER_TOKEN")
 	operatorToken := os.Getenv("AUTHRAIL_OPERATOR_TOKEN")
@@ -101,7 +87,7 @@ func main() {
 		}
 	}
 	runtimeLogs := sidecar.NewRuntimeLogs(os.Stderr)
-	synchronizer, err := sidecar.NewSynchronizer(sidecar.Options{
+	options, err := sidecar.ResolveDeploymentConnection(context.Background(), sidecar.Options{
 		RuntimeLogs:        runtimeLogs,
 		ControlPlaneURL:    os.Getenv("AUTHRAIL_CONTROL_PLANE_URL"),
 		Token:              os.Getenv("AUTHRAIL_DEPLOYMENT_TOKEN"),
@@ -112,6 +98,10 @@ func main() {
 		ExecutorPublicKeys: executorPublicKeys,
 		StateFile:          os.Getenv("AUTHRAIL_STATE_FILE"),
 	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	synchronizer, err := sidecar.NewSynchronizer(options)
 	if err != nil {
 		log.Fatal(err)
 	}

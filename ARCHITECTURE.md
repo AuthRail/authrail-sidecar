@@ -13,44 +13,30 @@ AuthRail ── signed deployment bundle ──▶ sidecar ◀── signed call
 
 ## Ownership and trust
 
-The executable's `setup` connection step opens this installation's browser sign-in
-page and accepts a proof-bound callback on an ephemeral IPv4 loopback listener.
-The person confirms one deployment. Its temporary setup bearer remains in memory
-and is accepted only by the server's dedicated setup routes. Redirects are refused;
-remote API/sign-in addresses require HTTPS. No provider key or browser cookie is
-transferred to the terminal.
+The operator configures the API origin and supplies the deployment token through
+the process environment or a mounted secret. The sidecar resolves organisation and
+deployment identity through the authenticated HTTPS connection endpoint. It accepts
+neither redirects nor a Rail bundle's self-declared key as initial signing trust.
 
-The terminal creates/reuses an Ed25519 private key and submits only the public PEM.
-Its private directory uses mode 0700 and files mode 0600. A saved connection binds
-that directory to one API origin, organisation and deployment; a different binding,
-unsafe file or different registered key stops setup without overwriting files.
-`connection.json` holds non-secret IDs, signing pins and the public-key fingerprint.
-It contains no setup bearer or deployment credential. This connection step does
-not start a sidecar or establish that an application function has been protected.
+A private connection record binds that API origin, identity and trusted pins to
+the runtime state. It retains only a credential digest, never the token. Unchanged
+credentials can restart offline with the saved binding; replacement credentials
+require live authentication to that same deployment. Existing signing trust changes
+only when the operator supplies reviewed fingerprints explicitly. Invalid state or
+a conflicting identity stops startup instead of resetting it.
 
-Native operational options are retained separately in versioned private metadata.
-The installer validates supported options, copies optional operator credentials and
-previous public keys into immutable private files, and atomically replaces only
-the configuration references during an explicit update. The current public key
-remains bound to the retained application key. A foreground restart loads these
-options without changing deployment credentials, Runtime state or queued work;
-unknown options and native/Docker ownership mismatches stop configuration.
+The application provisions its own Ed25519 private signing key and registers only
+the public key in Configure. The private key and provider credentials stay with the
+application. The sidecar receives the public key and a separate local adapter token.
+Current/previous application keys retain bounded overlap and queue acknowledgement
+rules. The operator updates mounted secrets under the owning credential/key
+lifecycle; restarting does not issue credentials, revoke consent or replay effects.
 
-Explicit credential replacement uses a separate purpose-bound browser grant.
-The terminal saves one private versioned candidate journal before confirmation;
-the grant pins the predecessor ID/generation, candidate ID/digest and retained
-executor fingerprint. Initial setup cannot rotate credentials. An interrupted
-replacement resumes only the same candidate after fresh confirmation, including
-an already-committed candidate whose acknowledgement was lost. Legacy generation
-metadata can be filled once from the exact predecessor; known authority never
-rebases. Local credential promotion is atomic and never restores an older token.
-An installation lock fences setup/configuration and foreground runs. Docker
-replacement additionally verifies ownership, exact container/image and volumes,
-confirms stop, updates only its private deployment-token mount through a stopped
-helper, verifies the resulting file, then restarts that same container if needed.
-Native promotion uses a short existing Runtime file lease while stopped; no
-Runtime journal lease is held across browser or API calls. Committed replacement,
-local installation failure and restart failure remain separate recovery facts.
+The private state directory uses mode 0700 and files mode 0600. Atomic writes fsync
+the replacement file before rename and sync the parent directory. The process lock
+fences concurrent owners of that complete state set. Docker mounts the entire state
+directory on a persistent volume; native process managers retain the same private
+path across restarts and version changes.
 
 | Owner | Responsibility |
 | --- | --- |

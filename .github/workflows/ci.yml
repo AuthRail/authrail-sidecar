@@ -43,7 +43,7 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
       - name: Check formatting
-        run: test -z "$(gofmt -l cmd internal sidecar docker/launcher)"
+        run: test -z "$(gofmt -l cmd sidecar docker/launcher)"
       - run: go vet ./...
       - run: go test -race ./...
 
