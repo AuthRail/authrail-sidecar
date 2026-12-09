@@ -191,8 +191,10 @@ including in Observe. A result-time reading that reuses request fields retains
 their call-time protections. This does not change Observe's business execution
 semantics or turn contextual interpretation into permission.
 
-Approved-destination protections use ordinary exact string comparisons. They do
-not perform network isolation, DNS checks, URL normalisation or redirect checks.
+The original `approved_destination_v1` template uses ordinary exact string
+comparisons. The web-specific `approved_web_destination_v1` template uses the
+HTTPS comparison described below. Neither performs network isolation, DNS
+verification or redirect checks.
 The protected application must execute against the checked destination.
 
 ## Guard processing requirements
@@ -353,3 +355,35 @@ the current result bundle to the original call bundle. Each remains recorded und
 its actual version with the retained result certificate. No equivalent-authority
 claim is inferred from labels or local IDs; Observe and unavailable retention fail
 closed. This never extends the original call/fact/permit expiry.
+
+### Web destination comparison
+
+`matches_destination_v1` compares a reviewed string with a canonical HTTPS
+hostname and optional path literal, such as `https://example.com/policies`.
+An explicit `*.` prefix allows the base hostname and its subdomains. Paths
+match on segment boundaries. Queries do not affect the match. Only ASCII DNS
+hostnames (including punycode) are supported. IP addresses, credentials,
+non-default ports, fragments, encoded paths, backslashes and dot segments are
+rejected. Missing and non-string values remain unresolved. Invalid saved
+policies are rejected. Negate the match to deny unapproved destinations.
+Executors must use the checked URL and reject unchecked redirects. Matching
+does not perform DNS verification or provide network isolation. This comparison
+requires a sidecar build that implements `matches_destination_v1`; older builds
+reject the unsupported condition.
+
+## Targeted redaction and shared Guard versions
+
+The reserved `authrail_redact_text_v2_1` through `authrail_redact_text_v2_7`
+processors replace detected sensitive spans with `[REDACTED]`, preserving other
+text. Their immutable versions pin the selected combination of credential, email
+and payment-card formats. A recognised unterminated private-key block is removed
+through the end of the selected text. Combinations use one processor per exact
+field, rather than overlapping independent processing claims. Old v1 whole-field
+handlers and withholding retain their original behaviour. The sidecar validates
+reserved versions and rejects evidence whose output retains a selected format.
+
+A bundle can repeat one Guard Rail/version identity for distinct reviewed action
+versions. Every entry retains its own operation contract and content. Runtime
+selects entries by the exact requested operation version; one action cannot use
+another action's content selection, assessment or processing requirements.
+Customer selection and renewal deduplicate the parent Guard version identity.

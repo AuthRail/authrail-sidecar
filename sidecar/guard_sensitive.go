@@ -26,11 +26,31 @@ func validSensitiveComparison(node condition) (string, bool) {
 	if node.Right.Kind != "literal" || json.Unmarshal(node.Right.Value, &profile) != nil {
 		return "", false
 	}
-	return profile, profile == "email_address_v1" || profile == "payment_card_v1"
+	return profile, profile == "email_address_v1" || profile == "payment_card_v1" || profile == "credential_formats_v2" || profile == "email_address_v2" || profile == "payment_card_v2"
 }
 
 // Fixed formats deliberately avoid guessing whether arbitrary text is personal data.
 func sensitiveFormatV1(profile, text string) bool {
+	mask := 0
+	switch profile {
+	case "credential_formats_v2":
+		mask = 1
+	case "email_address_v2":
+		mask = 2
+	case "payment_card_v2":
+		mask = 4
+	}
+	if strings.HasPrefix(profile, "targeted_v3_") {
+		mask = int(profile[len(profile)-1] - '0')
+	}
+	if mask >= 1 && mask <= 7 {
+		return redactTargetedV3(text, mask) != text
+	}
+
+	if strings.HasPrefix(profile, "targeted_v2_") {
+		mask := int(profile[len(profile)-1] - '0')
+		return mask >= 1 && mask <= 7 && redactTargetedV2(text, mask) != text
+	}
 	switch profile {
 	case "credential_formats_v1":
 		return credentialFormatV1(text)
@@ -85,6 +105,12 @@ func emailBoundaryByte(char byte, before bool) bool {
 }
 
 func builtinGuardVersion(id string) (string, bool) {
+	if version, ok := targetedVersionsV3[id]; ok {
+		return version, true
+	}
+	if version, ok := targetedVersionsV2[id]; ok {
+		return version, true
+	}
 	switch id {
 	case credentialRedactionHandlerID:
 		return credentialRedactionHandlerVersion, true
@@ -100,6 +126,12 @@ func builtinGuardVersion(id string) (string, bool) {
 }
 
 func builtinGuardProfile(id string) string {
+	if _, ok := targetedVersionsV3[id]; ok {
+		return "targeted_v3_" + id[len(id)-1:]
+	}
+	if _, ok := targetedVersionsV2[id]; ok {
+		return "targeted_v2_" + id[len(id)-1:]
+	}
 	switch id {
 	case credentialRedactionHandlerID:
 		return "credential_formats_v1"
