@@ -92,10 +92,11 @@ type railBinding struct {
 		} `json:"resourceIdentity"`
 	} `json:"operationContract"`
 	Content struct {
-		FormatVersion int                     `json:"formatVersion"`
-		Contextual    contextualConfiguration `json:"contextual"`
-		Rules         []json.RawMessage       `json:"rules"`
-		FactBindings  []struct {
+		FormatVersion      int                     `json:"formatVersion"`
+		UnavailableOutcome string                  `json:"unavailableOutcome,omitempty"`
+		Contextual         contextualConfiguration `json:"contextual"`
+		Rules              []json.RawMessage       `json:"rules"`
+		FactBindings       []struct {
 			FactKey           string `json:"factKey"`
 			DataRailVersionID string `json:"dataRailVersionId"`
 		} `json:"factBindings"`
@@ -244,6 +245,9 @@ func (s *Synchronizer) Evaluate(request EvaluationRequest) (Evaluation, error) {
 		response.readResult = request.Phase == "tool_result"
 	}
 	resolved := make(map[string]resolvedFact)
+	approvalDataFacts := make(map[string]bool)
+	approvalDataRails := make(map[string]bool)
+	blockingDataMissing, unapprovedUnresolved := false, false
 	for _, rail := range selected {
 		if request.Trajectory != nil && !reviewedTrajectoryValues(request.Trajectory.Values, rail.OperationContract.AvailableFields) {
 			return Evaluation{}, errors.New("trajectory fields are outside the reviewed Operation")
@@ -254,6 +258,27 @@ func (s *Synchronizer) Evaluate(request EvaluationRequest) (Evaluation, error) {
 		fact := resolveDataFact(rail, arguments, request.FactResolutions, s.options.Now())
 		resolved[rail.VersionID] = fact
 		response.Facts = append(response.Facts, fact.summary)
+		switch rail.Content.UnavailableOutcome {
+		case "", "block":
+		case "approval_required":
+			if !rail.OperationContract.ApprovalSupported {
+				return invalidBundle(response), nil
+			}
+		default:
+			return invalidBundle(response), nil
+		}
+		// Availability exceptions retain the actual missing-data evidence; no value becomes trusted.
+		if rail.Content.UnavailableOutcome != "" && fact.status != "trusted" {
+			response.Unresolved = append(response.Unresolved, UnresolvedField{Root: "facts", Path: []string{rail.SourceContextContract.FactKey}, Reason: fact.status})
+			if rail.Content.UnavailableOutcome == "approval_required" && (fact.status == "unavailable" || fact.status == "stale") {
+				approval = true
+				approvalDataFacts[rail.SourceContextContract.FactKey] = true
+				approvalDataRails[rail.VersionID] = true
+			} else {
+				contextMissing = true
+				blockingDataMissing = true
+			}
+		}
 	}
 	for _, rail := range selected {
 		if rail.Kind == "data" {
@@ -301,6 +326,20 @@ func (s *Synchronizer) Evaluate(request EvaluationRequest) (Evaluation, error) {
 				outcome, summary := s.resolveFallback(rail, request, arguments, result, current, manifest)
 				response.Contextual = append(response.Contextual, summary)
 				evaluated.outcome = outcome
+			}
+		}
+		for _, missing := range evaluated.unresolved {
+			eligible := false
+			if rail.Kind == "policy" && missing.Root == "facts" && len(missing.Path) == 1 {
+				for _, binding := range rail.Content.FactBindings {
+					if binding.FactKey == missing.Path[0] && approvalDataRails[binding.DataRailVersionID] {
+						eligible = true
+						break
+					}
+				}
+			}
+			if !eligible {
+				unapprovedUnresolved = true
 			}
 		}
 		response.MatchedRuleIDs = append(response.MatchedRuleIDs, evaluated.matched...)
@@ -356,11 +395,21 @@ func (s *Synchronizer) Evaluate(request EvaluationRequest) (Evaluation, error) {
 			}
 		}
 	}
+	dataApprovalException := len(approvalDataFacts) > 0 && !blockingDataMissing && !unapprovedUnresolved
+	for _, unresolved := range response.Unresolved {
+		if unresolved.Root != "facts" || len(unresolved.Path) != 1 || !approvalDataFacts[unresolved.Path[0]] {
+			dataApprovalException = false
+			break
+		}
+	}
 	switch {
 	case denied:
 		response.Outcome = "deny"
 		response.ReasonCodes = []string{"rail_denied"}
 		response.Unresolved = []UnresolvedField{}
+	case dataApprovalException:
+		response.Outcome = "approval_required"
+		response.ReasonCodes = []string{"approval_required"}
 	case approval && len(response.Unresolved) == 0:
 		response.Outcome = "approval_required"
 		response.ReasonCodes = []string{"approval_required"}

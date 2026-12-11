@@ -238,3 +238,15 @@ retained Enforce result certificate is required for that link: the API checks
 original call freshness, same attempt and current authority generation. Local
 bundle IDs alone cannot establish equivalence. Failed/ambiguous retention leaves
 a history gap and withholds the result. Observe keeps exact bundle continuity.
+
+## Data availability decisions
+
+A selected Data Rail can declare an unavailable outcome independently of Policy
+conditions. Legacy content without that setting keeps its prior behaviour. The
+explicit block option preserves missing-data evidence and stops execution. The
+approval option requires the reviewed Action's approval capability and applies only
+to unavailable or stale source answers. Untrusted identity, account, record or value
+cannot become an approval exception. A trusted read supplies a fact; it grants no
+business permission and cannot override a Policy or Guard denial. The signed report
+retains unresolved source evidence even when an exact availability exception asks
+for human approval.
