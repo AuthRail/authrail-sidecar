@@ -58,6 +58,33 @@ business arguments digest. The latter stays fixed across a reconciled no-effect
 retry while facts and trajectory are evaluated afresh; each execution receipt
 still binds its own full call digest.
 
+## Contextual fallback
+
+Policy Contextual AI uses the signed business instructions and exact reviewed text
+fields of an approval-enabled Action. The deterministic evaluator runs first for
+each Policy Rail. Its allow, deny or approval decision remains authoritative;
+only an indeterminate Rail without missing deterministic data is eligible for AI.
+An allow from another Rail cannot satisfy that unresolved Rail. A deterministic
+deny or approval avoids further interpretation.
+
+Adapters submit the normal signed evaluation envelope to authenticated
+`POST /contextual-requirements`. The sidecar verifies executor identity, exact
+bundle selection and trajectory before returning a v2 plan containing only
+eligible Rail IDs, phase and fields. It does not disclose the business instructions
+or retain a decision at this stage. Guard disclosure restrictions still apply to
+selected material. The final evaluation retains the ordinary reporting owner.
+
+A v2 reading proof binds organisation, deployment, bundle, Rail, Action version,
+request, phase, input, attribution, selected-material digest and executor key.
+AuthRail signs a bounded finding with an outcome instead of a typed assessment
+answer. The evaluator verifies that same scope and freshness. Trusted uncertainty
+requires approval; absent, invalid or unavailable findings remain closed. No AI
+finding can override a deterministic decision or fill missing ordinary data.
+
+Immutable published v1 assessment Rails retain their typed reader and original
+semantics. The legacy GET plan is confined to those contracts; new fallback
+requests and findings contain no assessment identity or answer schema.
+
 ## Bundle synchronization
 
 The sidecar authenticates one deployment to AuthRail and downloads its active

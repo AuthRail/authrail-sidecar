@@ -32,8 +32,10 @@ type contextualAssessment struct {
 	Answer   contextualAnswer `json:"answer"`
 }
 type contextualConfiguration struct {
-	Enabled     bool                   `json:"enabled"`
-	Assessments []contextualAssessment `json:"assessments"`
+	Enabled      bool                   `json:"enabled"`
+	Assessments  []contextualAssessment `json:"assessments,omitempty"`
+	Instructions string                 `json:"instructions,omitempty"`
+	Fields       []field                `json:"fields,omitempty"`
 }
 
 // ContextualFinding contains AuthRail's signed interpretation, never the selected source text.
@@ -49,7 +51,7 @@ type contextualValue struct {
 	DeploymentID       string    `json:"deploymentId"`
 	BundleID           string    `json:"bundleId"`
 	RailVersionID      string    `json:"railVersionId"`
-	AssessmentID       string    `json:"assessmentId"`
+	AssessmentID       string    `json:"assessmentId,omitempty"`
 	OperationVersionID string    `json:"operationVersionId"`
 	RequestID          string    `json:"requestId"`
 	Phase              string    `json:"phase"`
@@ -58,18 +60,22 @@ type contextualValue struct {
 	MaterialSHA256     string    `json:"materialSha256"`
 	Status             string    `json:"status"`
 	Value              any       `json:"value,omitempty"`
+	Outcome            string    `json:"outcome,omitempty"`
 	IssuedAt           time.Time `json:"issuedAt"`
 	ExpiresAt          time.Time `json:"expiresAt"`
 }
 type ContextualSummary struct {
 	RailVersionID string             `json:"railVersionId"`
-	AssessmentID  string             `json:"assessmentId"`
+	AssessmentID  string             `json:"assessmentId,omitempty"`
 	Status        string             `json:"status"`
+	Outcome       string             `json:"outcome,omitempty"`
 	Finding       *ContextualFinding `json:"finding,omitempty"`
 }
 type contextualRequirement struct {
-	RailVersionID string               `json:"railVersionId"`
-	Assessment    contextualAssessment `json:"assessment"`
+	RailVersionID string                `json:"railVersionId"`
+	Assessment    *contextualAssessment `json:"assessment,omitempty"`
+	Phase         string                `json:"phase,omitempty"`
+	Fields        []field               `json:"fields,omitempty"`
 }
 type contextualPlan struct {
 	FormatVersion          int                     `json:"formatVersion"`
@@ -87,7 +93,7 @@ type contextualRequest struct {
 	FormatVersion      int           `json:"formatVersion"`
 	BundleID           string        `json:"bundleId"`
 	RailVersionID      string        `json:"railVersionId"`
-	AssessmentID       string        `json:"assessmentId"`
+	AssessmentID       string        `json:"assessmentId,omitempty"`
 	OperationVersionID string        `json:"operationVersionId"`
 	RequestID          string        `json:"requestId"`
 	Phase              string        `json:"phase"`
@@ -127,9 +133,12 @@ func (s *Synchronizer) contextualPlan(operationID, phase string) contextualPlan 
 		if !rail.Content.Contextual.Enabled {
 			continue
 		}
+		if rail.Kind == "policy" && phase == "tool_call" && isFallback(rail.Content.Contextual) && validFallbackConfiguration(rail) {
+			plan.Requirements = append(plan.Requirements, contextualRequirement{RailVersionID: rail.VersionID, Phase: phase, Fields: rail.Content.Contextual.Fields})
+		}
 		for _, assessment := range rail.Content.Contextual.Assessments {
 			if assessment.Phase == phase || rail.Kind == "policy" && assessment.Phase == "tool_call" {
-				plan.Requirements = append(plan.Requirements, contextualRequirement{rail.VersionID, assessment})
+				plan.Requirements = append(plan.Requirements, contextualRequirement{RailVersionID: rail.VersionID, Assessment: &assessment})
 			}
 		}
 	}
@@ -141,7 +150,11 @@ func (s *Synchronizer) contextualPlan(operationID, phase string) contextualPlan 
 	// A result-time assessment can reuse request material, which still requires its call-time processing.
 	if phase == "tool_result" {
 		for _, requirement := range plan.Requirements {
-			for _, field := range requirement.Assessment.Fields {
+			fields := requirement.Fields
+			if requirement.Assessment != nil {
+				fields = requirement.Assessment.Fields
+			}
+			for _, field := range fields {
 				if field.Root == "arguments" {
 					phases = []string{"tool_call", "tool_result"}
 					break
@@ -192,6 +205,10 @@ func ContextualHandler(s *Synchronizer, adapterToken string) http.Handler {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/contextual-requirements") {
+			s.serveContextualPreflight(w, r)
+			return
+		}
 		if r.Method == http.MethodGet {
 			q := r.URL.Query()
 			op, phase := q.Get("operationVersionId"), q.Get("phase")
@@ -200,7 +217,15 @@ func ContextualHandler(s *Synchronizer, adapterToken string) http.Handler {
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(s.contextualPlan(op, phase))
+			plan := s.contextualPlan(op, phase)
+			legacy := []contextualRequirement{}
+			for _, requirement := range plan.Requirements {
+				if requirement.Assessment != nil {
+					legacy = append(legacy, requirement)
+				}
+			}
+			plan.Requirements = legacy
+			_ = json.NewEncoder(w).Encode(plan)
 			return
 		}
 		if r.Method != http.MethodPost {
@@ -255,15 +280,20 @@ func ContextualHandler(s *Synchronizer, adapterToken string) http.Handler {
 
 func (s *Synchronizer) validContextualRequest(request contextualRequest) bool {
 	plan := s.contextualPlan(request.OperationVersionID, request.Phase)
-	if request.FormatVersion != 1 || plan.Coverage != "evaluated" || plan.BundleID == nil || *plan.BundleID != request.BundleID ||
+	if (request.FormatVersion != 1 && request.FormatVersion != 2) || plan.Coverage != "evaluated" || plan.BundleID == nil || *plan.BundleID != request.BundleID ||
 		!uuidPattern.MatchString(request.RequestID) || !extractionDigestPattern.MatchString(request.AttributionSHA256) || !extractionDigestPattern.MatchString(request.InputSHA256) || len(request.Material) > 24000 {
 		return false
 	}
 	var selected *contextualAssessment
 	for _, requirement := range plan.Requirements {
-		if requirement.RailVersionID == request.RailVersionID && requirement.Assessment.ID == request.AssessmentID {
-			item := requirement.Assessment
-			selected = &item
+		if requirement.RailVersionID != request.RailVersionID {
+			continue
+		}
+		if request.FormatVersion == 1 && requirement.Assessment != nil && requirement.Assessment.ID == request.AssessmentID {
+			selected = requirement.Assessment
+		}
+		if request.FormatVersion == 2 && request.AssessmentID == "" && requirement.Assessment == nil && requirement.Phase == request.Phase {
+			selected = &contextualAssessment{Fields: requirement.Fields}
 		}
 	}
 	material, err := base64.RawURLEncoding.Strict().DecodeString(request.Material)
@@ -304,7 +334,7 @@ func (s *Synchronizer) validContextualRequest(request contextualRequest) bool {
 		DeploymentID       string `json:"deploymentId"`
 		BundleID           string `json:"bundleId"`
 		RailVersionID      string `json:"railVersionId"`
-		AssessmentID       string `json:"assessmentId"`
+		AssessmentID       string `json:"assessmentId,omitempty"`
 		OperationVersionID string `json:"operationVersionId"`
 		RequestID          string `json:"requestId"`
 		Phase              string `json:"phase"`
@@ -314,7 +344,7 @@ func (s *Synchronizer) validContextualRequest(request contextualRequest) bool {
 		KeySHA256          string `json:"keySha256"`
 		IssuedAt           int64  `json:"issuedAt"`
 		ExpiresAt          int64  `json:"expiresAt"`
-	}{"authrail.contextual.request.v1", s.options.OrganisationID, s.options.DeploymentID, request.BundleID, request.RailVersionID, request.AssessmentID,
+	}{contextualRequestType(request.FormatVersion), s.options.OrganisationID, s.options.DeploymentID, request.BundleID, request.RailVersionID, request.AssessmentID,
 		request.OperationVersionID, request.RequestID, request.Phase, request.InputSHA256, request.AttributionSHA256, hex.EncodeToString(hash[:]), request.KeySHA256, proof.IssuedAt, proof.ExpiresAt})
 	signature, err := base64.RawURLEncoding.Strict().DecodeString(proof.Signature)
 	if err != nil {
@@ -422,8 +452,14 @@ func (s *Synchronizer) decodeContextualFinding(finding ContextualFinding, curren
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
-	if decoder.Decode(&value) != nil || decoder.Decode(new(any)) != io.EOF || value.Type != "authrail.contextual.finding.v1" {
+	if decoder.Decode(&value) != nil || decoder.Decode(new(any)) != io.EOF || (value.Type != "authrail.contextual.finding.v1" && value.Type != "authrail.contextual.finding.v2") {
 		return value, errors.New("contextual finding is invalid")
+	}
+	if value.Type == "authrail.contextual.finding.v2" {
+		var raw map[string]json.RawMessage
+		if json.Unmarshal(data, &raw) != nil || raw["assessmentId"] != nil || raw["value"] != nil {
+			return value, errors.New("fallback finding contains retired assessment fields")
+		}
 	}
 	return value, nil
 }
