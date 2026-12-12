@@ -27,6 +27,14 @@ type executionReceipt struct {
 // ExecutionReceiptHandler forwards bounded signed executor claims. It never
 // invents an outcome or retries an uncertain report on the executor's behalf.
 func ExecutionReceiptHandler(syncer *Synchronizer, adapterToken string, telemetry ...*Telemetry) http.Handler {
+	return executionReceiptHandler(syncer, adapterToken, false, telemetry...)
+}
+
+func ExecutionStatusHandler(syncer *Synchronizer, adapterToken string) http.Handler {
+	return executionReceiptHandler(syncer, adapterToken, true)
+}
+
+func executionReceiptHandler(syncer *Synchronizer, adapterToken string, readStatus bool, telemetry ...*Telemetry) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if r.Method != http.MethodPost {
@@ -63,19 +71,20 @@ func ExecutionReceiptHandler(syncer *Synchronizer, adapterToken string, telemetr
 			return
 		}
 		switch receipt.Event {
-		case "started", "succeeded", "failed", "unknown", "reconciled_succeeded", "reconciled_failed":
+		case "started", "succeeded", "failed", "unknown", "reconciled_succeeded", "reconciled_failed", "status":
 		default:
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if receipt.Event == "started" && receipt.ProviderReference != nil ||
+		if readStatus != (receipt.Event == "status") ||
+			(receipt.Event == "started" || readStatus) && receipt.ProviderReference != nil ||
 			strings.HasPrefix(receipt.Event, "reconciled_") && receipt.ProviderReference == nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
 		idempotencyKey := receipt.ActionID + ":" + receipt.AttemptID + ":" + receipt.Event
-		if len(r.Header.Values("Idempotency-Key")) != 1 ||
-			r.Header.Get("Idempotency-Key") != idempotencyKey {
+		if !readStatus && (len(r.Header.Values("Idempotency-Key")) != 1 ||
+			r.Header.Get("Idempotency-Key") != idempotencyKey) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -91,9 +100,13 @@ func ExecutionReceiptHandler(syncer *Synchronizer, adapterToken string, telemetr
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 		defer cancel()
+		path := "/runtime/deployment/execution-receipts"
+		if readStatus {
+			path += "/status"
+		}
 		request, err := http.NewRequestWithContext(ctx, http.MethodPost,
 			strings.TrimRight(syncer.options.ControlPlaneURL, "/")+
-				"/runtime/deployment/execution-receipts", bytes.NewReader(body))
+				path, bytes.NewReader(body))
 		if err != nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
@@ -110,6 +123,34 @@ func ExecutionReceiptHandler(syncer *Synchronizer, adapterToken string, telemetr
 			return
 		}
 		defer response.Body.Close()
+		if readStatus {
+			if response.StatusCode != http.StatusOK {
+				switch response.StatusCode {
+				case http.StatusNotFound, http.StatusTooManyRequests:
+					w.WriteHeader(response.StatusCode)
+				default:
+					w.WriteHeader(http.StatusServiceUnavailable)
+				}
+				return
+			}
+			var status struct {
+				ActionID         string    `json:"actionId"`
+				AttemptID        string    `json:"attemptId"`
+				ActionState      string    `json:"actionState"`
+				IsCurrentAttempt bool      `json:"isCurrentAttempt"`
+				LastReceipt      string    `json:"lastReceipt"`
+				RecordedAt       time.Time `json:"recordedAt"`
+			}
+			if decodeControlPlaneResponse(response.Body, 2048, &status) != nil ||
+				status.ActionID != receipt.ActionID || status.AttemptID != receipt.AttemptID ||
+				status.ActionState == "" || status.LastReceipt == "" || status.RecordedAt.IsZero() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(status)
+			return
+		}
 		if response.StatusCode != http.StatusCreated {
 			w.WriteHeader(http.StatusConflict)
 			return

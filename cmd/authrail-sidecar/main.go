@@ -153,6 +153,9 @@ func main() {
 		mux.Handle("POST /approval-permits/recover",
 			telemetry.WrapHTTP("approval_recover", sidecar.ApprovalPermitRecoveryHandler(synchronizer, adapterToken)))
 		mux.Handle("POST /execution/observed-receipts", telemetry.WrapHTTP("observed_execution_receipt", sidecar.ObservedExecutionReceiptHandler(synchronizer, adapterToken, telemetry)))
+		mux.Handle("POST /execution-receipts/status", telemetry.WrapHTTP("execution_status", sidecar.ExecutionStatusHandler(synchronizer, adapterToken)))
+		mux.Handle("POST /models/invoke", telemetry.WrapHTTP("model_invoke", sidecar.ModelHandler(synchronizer, adapterToken, false)))
+		mux.Handle("POST /models/stream", telemetry.WrapHTTP("model_stream", sidecar.ModelHandler(synchronizer, adapterToken, true)))
 		mux.Handle("POST /execution-receipts",
 			telemetry.WrapHTTP("execution_receipt", sidecar.ExecutionReceiptHandler(synchronizer, adapterToken, telemetry)))
 	}

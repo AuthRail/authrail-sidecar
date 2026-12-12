@@ -128,7 +128,7 @@ func (t *Telemetry) WrapHTTP(route string, next http.Handler) http.Handler {
 			span.End()
 		}
 		t.logs.emit(runtimeLogEvent{Event: "request_completed", Operation: logChoice(route,
-			"evaluate", "guard_requirements", "data_requirements", "integration_operations", "approval_claim", "approval_recover", "approval_status", "observed_execution_receipt", "execution_receipt"),
+			"evaluate", "guard_requirements", "data_requirements", "integration_operations", "approval_claim", "approval_recover", "approval_status", "observed_execution_receipt", "execution_receipt", "model_invoke", "model_stream"),
 			Status: wrapped.status, DurationMS: time.Since(started).Milliseconds()})
 	})
 }
@@ -198,6 +198,10 @@ func (t *Telemetry) Shutdown(ctx context.Context) error {
 type statusWriter struct {
 	http.ResponseWriter
 	status int
+}
+
+func (w *statusWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 func (w *statusWriter) WriteHeader(status int) {
