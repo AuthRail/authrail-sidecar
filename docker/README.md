@@ -1,10 +1,6 @@
-# Operator-managed Docker installation
+# Run the AuthRail sidecar with Docker Compose
 
-This recipe runs the current source using environment configuration and mounted
-secrets. No interactive installer or browser sign-in is needed. Your AuthRail API
-must provide the deployment connection endpoint described in the root
-[protocol reference](../PROTOCOL.md#deployment-connection). Previously published
-0.2.0 images predate this flow; do not substitute them for this source build.
+Run sidecar 0.3.0 from Docker Hub or GHCR with mounted deployment credentials. The API must support the [deployment connection protocol](../PROTOCOL.md#deployment-connection).
 
 The sidecar runs beside the protected application. AuthRail supplies signed Rails
 and retains reports. Prepare a named deployment in Agents, select published Rails,
@@ -12,34 +8,19 @@ choose Observe or Enforce, create its deployment token and register the applicat
 public signing key. The application keeps its private signing key and provider
 credentials. Obtain the API address from your administrator.
 
-The main recipe below builds **a local image from source**, then starts its
-container. Docker compiles Go inside a temporary build stage; you do not run
-`go build` on the host or copy a native binary into the image. A local build
-is not a published artifact.
+## 1. Pull the release and get the Compose file
 
-## 1. Get the source and build the image
-
-Install Git and Docker with the Compose plugin. On macOS/Windows, start Docker
-Desktop; on Linux, ensure Docker Engine is running. Then:
+With Docker Engine or Docker Desktop running, pull the release and select it for Compose.
 
 ```sh
-git clone https://github.com/AuthRail/authrail-sidecar.git
+export AUTHRAIL_SIDECAR_IMAGE=authrail/authrail-sidecar:0.3.0
+docker pull "$AUTHRAIL_SIDECAR_IMAGE"
+docker run --rm "$AUTHRAIL_SIDECAR_IMAGE" --version
+git clone --branch v0.3.0 --depth 1 https://github.com/AuthRail/authrail-sidecar.git
 cd authrail-sidecar
-docker build -t authrail-sidecar:development .
 ```
 
-Run the remaining commands from this repository directory. The trailing `.`
-tells Docker which files to build. Docker downloads its Go builder image and
-modules, then creates the local image `authrail-sidecar:development`. You will
-start that image in step 3. Select the source commit under your team’s change
-process so the build can be reproduced later.
-For a host application, use the [native installation guide](https://docs.authrail.io/docs/native).
-
-The image contains the decision binary, a small credential/health launcher and
-public CA certificates. It runs as UID/GID `10001:10001` without a shell. The
-launcher replaces itself with the sidecar so SIGTERM reaches the process directly.
-The Compose configuration uses a read-only root filesystem, no capabilities,
-and a 15-second stop grace period (the process allows five seconds for shutdown).
+For GHCR, set the image to `ghcr.io/authrail/authrail-sidecar:0.3.0`. Run the remaining commands from the checkout containing `docker/compose.yaml`.
 
 ## 2. Prepare your AuthRail settings and private files
 
@@ -69,7 +50,7 @@ Set these shell variables to the paths and non-secret setup values. Replace
 all placeholders; the API origin comes from your AuthRail administrator:
 
 ```sh
-export AUTHRAIL_CONTROL_PLANE_URL=https://your-authrail-api.example.com
+export AUTHRAIL_CONTROL_PLANE_URL=https://api.authrail.io
 export AUTHRAIL_DEPLOYMENT_TOKEN_PATH=/private/runtime/deployment-token
 export AUTHRAIL_ADAPTER_TOKEN_PATH=/private/runtime/adapter-token
 export AUTHRAIL_EXECUTOR_PUBLIC_KEY_PATH=/private/runtime/executor-public.pem
@@ -77,15 +58,15 @@ export AUTHRAIL_EXECUTOR_PUBLIC_KEY_PATH=/private/runtime/executor-public.pem
 
 ## 3. Start the container and check readiness
 
-With the image built and the settings above exported in the same terminal:
+With the release image pulled and the settings above exported in the same terminal:
 
 ```sh
-docker compose -p authrail-runtime -f docker/compose.yaml up -d
+docker compose -p authrail-runtime -f docker/compose.yaml up -d --no-build
 docker compose -p authrail-runtime -f docker/compose.yaml ps
 docker compose -p authrail-runtime -f docker/compose.yaml exec sidecar /usr/local/bin/authrail-container health
 ```
 
-`up -d` starts the local image in the background and creates the named state
+`up -d` starts the selected image in the background and creates the named state
 volume on first use. The last command produces no output and exits 0 when a
 valid signed bundle is loaded. If it exits 1 or Compose reports `unhealthy`,
 check the API address, selected Rails, credential files and signing-key pin.
@@ -95,52 +76,7 @@ Inspect startup messages with:
 docker compose -p authrail-runtime -f docker/compose.yaml logs --tail 50 sidecar
 ```
 
-Keep credentials out of copied logs. To stop and later resume the same instance:
-
-```sh
-docker compose -p authrail-runtime -f docker/compose.yaml stop sidecar
-docker compose -p authrail-runtime -f docker/compose.yaml start sidecar
-```
-
-Keep the same project name and volume; never add `-v` to a removal command.
-To rebuild changed source and recreate the container deliberately, use
-`docker compose -p authrail-runtime -f docker/compose.yaml up -d --build`, then
-recreate any executor sharing its network namespace as explained below.
-
-Run these commands from the repository root. The default local image tag is
-`authrail-sidecar:development`. If you maintain a reviewed compatible registry
-image instead, set `AUTHRAIL_SIDECAR_IMAGE` to its immutable digest and use
-`up -d --no-build`. A source push does not publish an updated image.
-
-Run `python3 scripts/docker-smoke.py` after building to verify the image using
-disposable `authrail-package-*` containers and a volume. The check requires the
-`node:22-slim` fixture image, removes only its own resources, and covers private
-state, namespace connectivity, readiness, graceful shutdown, sequence rollback
-protection and offline restart. It uses an isolated protocol fixture, so a
-separate connected server/SDK/protected-executor check is still required.
-
-`GO_IMAGE` can pin the Go builder to a reviewed digest. Native target architecture
-is selected by Docker; use Buildx `--platform linux/amd64,linux/arm64` with an
-appropriate builder to produce a multi-platform release. No registry publication
-is performed by this repository's Docker build.
-
-The health command exits zero only when `/health` responds with a valid signed
-bundle. A fresh deployment with no selected bundle stays unhealthy. A cached
-unexpired bundle can remain healthy during a control-plane outage; this is not
-proof of central recording, adapter coverage or executor availability. Docker's
-health status does not restart an unhealthy running process. Review full health
-metadata with a trusted HTTP client in the shared network namespace: sequence,
-mode, coverage, sync status, expiry, public-key fingerprints and pending/blocked
-report counts all matter before Enforce. Health returns no token or private key.
-
-The container-only launcher supports `AUTHRAIL_DEPLOYMENT_TOKEN_FILE`,
-`AUTHRAIL_ADAPTER_TOKEN_FILE`, and optional `AUTHRAIL_OPERATOR_TOKEN_FILE`.
-It rejects a direct variable and corresponding file variable set together. A
-single trailing line ending is accepted. Mount optional operator-token and
-previous-executor-public-key files separately if needed; never put the operator
-credential in the agent or ordinary executor. Other configuration variables
-are described in the root README. Export `AUTHRAIL_OTLP_ENDPOINT` to an OTLP/HTTP
-Collector reachable from this container; telemetry failure cannot grant a call.
+A healthy sidecar has loaded valid signed rules. Enforce also needs AuthRail to acknowledge the required execution records. Check [health and reporting](../OPERATIONS.md#check-health-and-recording) if the container is running but a protected call cannot proceed.
 
 ## 4. Connect your protected application
 
@@ -173,17 +109,7 @@ new namespace. Do not place the untrusted agent in this namespace: it must not
 reach the sidecar directly or read executor secrets. SDK wrapping and namespace
 placement alone do not prove all provider/credential bypass paths are closed.
 
-For a host-native executor on Linux, a reviewed alternative is Docker host
-networking; it shares host loopback and reduces isolation. Docker Desktop 4.34+
-requires explicitly enabling host networking. Do not silently enable it, publish
-the decision port, or change the listener to `0.0.0.0`. See Docker's official
-[host networking](https://docs.docker.com/engine/network/drivers/host/) and
-[Compose network mode](https://docs.docker.com/reference/compose-file/services/#network_mode)
-contracts. With ordinary bridge networking, host `127.0.0.1` refers to this
-container. A local development API therefore needs reviewed same-namespace
-placement or HTTPS routing; `http://host.docker.internal` is deliberately
-rejected by the current control-plane URL security rule. A Collector may use
-its private Compose DNS address. No provider credentials belong in the sidecar.
+For a host application, use the [native installation](https://docs.authrail.io/docs/native).
 
 ## Restart, offline recovery and upgrades
 
