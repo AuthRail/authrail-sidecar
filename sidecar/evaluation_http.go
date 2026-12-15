@@ -3,11 +3,14 @@ package sidecar
 import (
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"regexp"
 	"strings"
 )
+
+const maxEvaluationRequestBytes = 512 * 1024
 
 var actionKeyPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 var identityRefPattern = actionKeyPattern
@@ -38,7 +41,7 @@ func EvaluationHandler(syncer *Synchronizer, adapterToken string, telemetry ...*
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, 128*1024)
+		r.Body = http.MaxBytesReader(w, r.Body, maxEvaluationRequestBytes)
 		defer r.Body.Close()
 		decoder := json.NewDecoder(r.Body)
 		decoder.UseNumber()
@@ -64,6 +67,10 @@ func EvaluationHandler(syncer *Synchronizer, adapterToken string, telemetry ...*
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
+		if err := syncer.checkExpectedBundle(request.ExpectedBundle); err != nil {
+			writeEvaluationPreparationError(w, err)
+			return
+		}
 		syncer.trajectoryMu.Lock()
 		if err := syncer.verifyTrajectoryLocked(&request, r.Header.Get("Idempotency-Key")); err != nil {
 			syncer.trajectoryMu.Unlock()
@@ -73,23 +80,50 @@ func EvaluationHandler(syncer *Synchronizer, adapterToken string, telemetry ...*
 		evaluation, err := syncer.Evaluate(request)
 		if err != nil {
 			syncer.trajectoryMu.Unlock()
-			w.WriteHeader(http.StatusBadRequest)
+			writeEvaluationPreparationError(w, err)
 			return
 		}
-		if err := syncer.recordTrajectoryResultLocked(request, r.Header.Get("Idempotency-Key"), evaluation); err != nil {
+		trajectoryErr := syncer.recordTrajectoryResultLocked(request, r.Header.Get("Idempotency-Key"), evaluation)
+		pendingRenewal := errors.Is(trajectoryErr, errTrajectoryRenewal)
+		if trajectoryErr != nil && !pendingRenewal {
 			_ = syncer.markTrajectoryGapLocked(request)
 			syncer.trajectoryMu.Unlock()
 			writeTrajectoryUnavailable(w, request, syncer.Snapshot().Mode, telemetry...)
 			return
 		}
 		syncer.trajectoryMu.Unlock()
-		if retained, status := syncer.retainObserve(r.Context(),
-			r.Header.Get("Idempotency-Key"), request, evaluation, traceparent); status == "retained" {
+		retained, status := syncer.retainObserve(r.Context(), r.Header.Get("Idempotency-Key"), request, evaluation, traceparent)
+		if pendingRenewal {
+			// Do not hold the local trajectory lock across the control-plane call.
+			// Failed or ambiguous retention never supplies a new prior-read fact.
+			syncer.trajectoryMu.Lock()
+			if status != "retained" || !uuidPattern.MatchString(retained.ActionID) || !uuidPattern.MatchString(retained.CertificateID) {
+				_ = syncer.markTrajectoryGapLocked(request)
+				syncer.trajectoryMu.Unlock()
+				writeTrajectoryUnavailable(w, request, syncer.Snapshot().Mode, telemetry...)
+				return
+			}
+			if err := syncer.recordTrajectoryResultLocked(request, r.Header.Get("Idempotency-Key"), evaluation, retained.CertificateID); err != nil {
+				_ = syncer.markTrajectoryGapLocked(request)
+				syncer.trajectoryMu.Unlock()
+				writeTrajectoryUnavailable(w, request, syncer.Snapshot().Mode, telemetry...)
+				return
+			}
+			syncer.trajectoryMu.Unlock()
+		}
+		if status == "retained" {
 			evaluation.RecordingStatus = status
 			evaluation.ActionID = retained.ActionID
 			evaluation.ApprovalRequestID = retained.ApprovalRequestID
 			evaluation.CertificateID = retained.CertificateID
 			evaluation.ReportReplayed = &retained.Replayed
+			// The server may restrict an allowed operation using the application's
+			// human-confirmation preference. The retained, signed Rail report above
+			// stays unchanged; this gate can never relax a Rail decision.
+			if retained.ApprovalRequired && evaluation.Outcome == "allow" {
+				evaluation.Outcome = "approval_required"
+				evaluation.ReasonCodes = append(evaluation.ReasonCodes, "application_confirmation_required")
+			}
 		} else {
 			evaluation.RecordingStatus = status
 		}
@@ -103,7 +137,7 @@ func EvaluationHandler(syncer *Synchronizer, adapterToken string, telemetry ...*
 
 func writeTrajectoryUnavailable(w http.ResponseWriter, request EvaluationRequest, mode string, telemetry ...*Telemetry) {
 	w.Header().Set("Content-Type", "application/json")
-	evaluation := Evaluation{RequestID: request.RequestID, Mode: "observe",
+	evaluation := Evaluation{RequestID: request.RequestID, Mode: mode,
 		Enforced: false, Coverage: "unavailable", Outcome: "additional_context_required",
 		ReasonCodes: []string{"trajectory_unverified"},
 		Unresolved: []UnresolvedField{{Root: "trajectory",
@@ -115,4 +149,14 @@ func writeTrajectoryUnavailable(w http.ResponseWriter, request EvaluationRequest
 			Outcome: "additional_context_required", Recording: "unavailable"})
 	}
 	_ = json.NewEncoder(w).Encode(evaluation)
+}
+
+func writeEvaluationPreparationError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errConfigurationChanged) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"code":"configuration_changed"}`))
+		return
+	}
+	w.WriteHeader(http.StatusBadRequest)
 }

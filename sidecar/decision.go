@@ -1,16 +1,23 @@
 package sidecar
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
-	"io"
 	"strings"
 )
 
 // Evaluation is advisory in Observe. It never authorizes execution.
+// ExpectedBundle is a denial-only preparation fence, never execution authority.
+type ExpectedBundle struct {
+	BundleID string `json:"bundleId"`
+	Sequence int64  `json:"sequence"`
+}
+
+var errConfigurationChanged = errors.New("prepared configuration changed")
+
 type EvaluationRequest struct {
 	FormatVersion      int                 `json:"formatVersion"`
+	ExpectedBundle     *ExpectedBundle     `json:"expectedBundle,omitempty"`
 	RequestID          string              `json:"requestId"`
 	OperationVersionID string              `json:"operationVersionId"`
 	Phase              string              `json:"phase"`
@@ -22,6 +29,7 @@ type EvaluationRequest struct {
 	IdentityProof      IdentityProof       `json:"identityProof"`
 	ReviewSummary      *ReviewSummary      `json:"reviewSummary,omitempty"`
 	GuardEvidence      []GuardEvidence     `json:"guardEvidence,omitempty"`
+	ContextualFindings []ContextualFinding `json:"contextualFindings,omitempty"`
 }
 
 type Attribution struct {
@@ -33,26 +41,29 @@ type Attribution struct {
 }
 
 type Evaluation struct {
-	RequestID         string                  `json:"requestId"`
-	Mode              string                  `json:"mode"`
-	Enforced          bool                    `json:"enforced"`
-	Coverage          string                  `json:"coverage"`
-	Outcome           string                  `json:"outcome"`
-	Sequence          int64                   `json:"sequence"`
-	BundleID          *string                 `json:"bundleId"`
-	RailVersionIDs    []string                `json:"railVersionIds"`
-	MatchedRuleIDs    []string                `json:"matchedRuleIds"`
-	ReasonCodes       []string                `json:"reasonCodes"`
-	Unresolved        []UnresolvedField       `json:"unresolved"`
-	Facts             []FactSummary           `json:"facts,omitempty"`
-	Obligations       []GuardObligationStatus `json:"obligations,omitempty"`
-	RecordingStatus   string                  `json:"recordingStatus,omitempty"`
-	ReportReplayed    *bool                   `json:"reportReplayed,omitempty"`
-	ActionID          string                  `json:"actionId,omitempty"`
-	ApprovalRequestID *string                 `json:"approvalRequestId,omitempty"`
-	CertificateID     string                  `json:"certificateId,omitempty"`
-	readResult        bool                    `json:"-"`
-	readCall          bool                    `json:"-"`
+	RequestID              string                  `json:"requestId"`
+	Mode                   string                  `json:"mode"`
+	Enforced               bool                    `json:"enforced"`
+	Coverage               string                  `json:"coverage"`
+	Outcome                string                  `json:"outcome"`
+	Sequence               int64                   `json:"sequence"`
+	BundleID               *string                 `json:"bundleId"`
+	RailVersionIDs         []string                `json:"railVersionIds"`
+	MatchedRuleIDs         []string                `json:"matchedRuleIds"`
+	ReasonCodes            []string                `json:"reasonCodes"`
+	Unresolved             []UnresolvedField       `json:"unresolved"`
+	Facts                  []FactSummary           `json:"facts,omitempty"`
+	Obligations            []GuardObligationStatus `json:"obligations,omitempty"`
+	Contextual             []ContextualSummary     `json:"contextual,omitempty"`
+	RecordingStatus        string                  `json:"recordingStatus,omitempty"`
+	ReportReplayed         *bool                   `json:"reportReplayed,omitempty"`
+	ActionID               string                  `json:"actionId,omitempty"`
+	ApprovalRequestID      *string                 `json:"approvalRequestId,omitempty"`
+	CertificateID          string                  `json:"certificateId,omitempty"`
+	readResult             bool                    `json:"-"`
+	readCall               bool                    `json:"-"`
+	contextualRequirements []contextualRequirement `json:"-"`
+	contextualBypassAI     bool                    `json:"-"`
 }
 
 type UnresolvedField struct {
@@ -69,9 +80,10 @@ type railBinding struct {
 	SourceContextVersionID string       `json:"sourceContextVersionId"`
 	SourceContextContract  factContract `json:"sourceContextContract"`
 	OperationContract      struct {
-		RequiredCoverage []string         `json:"requiredCoverage"`
-		AvailableFields  []availableField `json:"availableFields"`
-		ExpectedEffects  []struct {
+		RequiredCoverage  []string         `json:"requiredCoverage"`
+		ApprovalSupported bool             `json:"approvalSupported"`
+		AvailableFields   []availableField `json:"availableFields"`
+		ExpectedEffects   []struct {
 			Kind string `json:"kind"`
 		} `json:"expectedEffects"`
 		ResourceIdentity *struct {
@@ -80,9 +92,11 @@ type railBinding struct {
 		} `json:"resourceIdentity"`
 	} `json:"operationContract"`
 	Content struct {
-		FormatVersion int               `json:"formatVersion"`
-		Rules         []json.RawMessage `json:"rules"`
-		FactBindings  []struct {
+		FormatVersion      int                     `json:"formatVersion"`
+		UnavailableOutcome string                  `json:"unavailableOutcome,omitempty"`
+		Contextual         contextualConfiguration `json:"contextual"`
+		Rules              []json.RawMessage       `json:"rules"`
+		FactBindings       []struct {
 			FactKey           string `json:"factKey"`
 			DataRailVersionID string `json:"dataRailVersionId"`
 		} `json:"factBindings"`
@@ -132,10 +146,10 @@ type ruleResult struct {
 }
 
 func (s *Synchronizer) Evaluate(request EvaluationRequest) (Evaluation, error) {
-	if request.FormatVersion != 1 || !uuidPattern.MatchString(request.RequestID) ||
+	if request.FormatVersion != 1 || !validExpectedBundle(request.ExpectedBundle) || !uuidPattern.MatchString(request.RequestID) ||
 		!uuidPattern.MatchString(request.OperationVersionID) ||
 		(request.Phase != "tool_call" && request.Phase != "tool_result") ||
-		len(request.FactResolutions) > 100 || !validGuardEvidence(request.GuardEvidence, request.Phase) {
+		len(request.FactResolutions) > 100 || len(request.ContextualFindings) > 8 || !validGuardEvidence(request.GuardEvidence, request.Phase) {
 		return Evaluation{}, errors.New("evaluation request is invalid")
 	}
 	for _, resolution := range request.FactResolutions {
@@ -175,6 +189,10 @@ func (s *Synchronizer) Evaluate(request EvaluationRequest) (Evaluation, error) {
 		s.options.DeploymentID, s.options.TrustedPins, s.options.Now())
 	if err != nil || manifest == nil || manifest.Sequence < floor {
 		return response, nil
+	}
+	// Never retain a decision made against a different prepared selection.
+	if request.ExpectedBundle != nil && (request.ExpectedBundle.BundleID != manifest.BundleID || request.ExpectedBundle.Sequence != manifest.Sequence) {
+		return Evaluation{}, errConfigurationChanged
 	}
 	response.Mode = manifest.Mode
 	response.BundleID = &manifest.BundleID
@@ -227,6 +245,9 @@ func (s *Synchronizer) Evaluate(request EvaluationRequest) (Evaluation, error) {
 		response.readResult = request.Phase == "tool_result"
 	}
 	resolved := make(map[string]resolvedFact)
+	approvalDataFacts := make(map[string]bool)
+	approvalDataRails := make(map[string]bool)
+	blockingDataMissing, unapprovedUnresolved := false, false
 	for _, rail := range selected {
 		if request.Trajectory != nil && !reviewedTrajectoryValues(request.Trajectory.Values, rail.OperationContract.AvailableFields) {
 			return Evaluation{}, errors.New("trajectory fields are outside the reviewed Operation")
@@ -237,6 +258,27 @@ func (s *Synchronizer) Evaluate(request EvaluationRequest) (Evaluation, error) {
 		fact := resolveDataFact(rail, arguments, request.FactResolutions, s.options.Now())
 		resolved[rail.VersionID] = fact
 		response.Facts = append(response.Facts, fact.summary)
+		switch rail.Content.UnavailableOutcome {
+		case "", "block":
+		case "approval_required":
+			if !rail.OperationContract.ApprovalSupported {
+				return invalidBundle(response), nil
+			}
+		default:
+			return invalidBundle(response), nil
+		}
+		// Availability exceptions retain the actual missing-data evidence; no value becomes trusted.
+		if rail.Content.UnavailableOutcome != "" && fact.status != "trusted" {
+			response.Unresolved = append(response.Unresolved, UnresolvedField{Root: "facts", Path: []string{rail.SourceContextContract.FactKey}, Reason: fact.status})
+			if rail.Content.UnavailableOutcome == "approval_required" && (fact.status == "unavailable" || fact.status == "stale") {
+				approval = true
+				approvalDataFacts[rail.SourceContextContract.FactKey] = true
+				approvalDataRails[rail.VersionID] = true
+			} else {
+				contextMissing = true
+				blockingDataMissing = true
+			}
+		}
 	}
 	for _, rail := range selected {
 		if rail.Kind == "data" {
@@ -257,9 +299,48 @@ func (s *Synchronizer) Evaluate(request EvaluationRequest) (Evaluation, error) {
 				}
 			}
 		}
+		if rail.Content.Contextual.Enabled && !isFallback(rail.Content.Contextual) {
+			for _, assessment := range rail.Content.Contextual.Assessments {
+				if assessment.Phase != request.Phase && !(rail.Kind == "policy" && assessment.Phase == "tool_call") {
+					continue
+				}
+				fact, summary := s.resolveContextual(rail, assessment, request, arguments, result, current, manifest)
+				facts["@contextual:"+assessment.ID] = fact
+				response.Contextual = append(response.Contextual, summary)
+			}
+		}
 		evaluated, err := evaluateRules(rail, request.Phase, arguments, result, request.Attribution, facts, request.Trajectory, coveredReads)
 		if err != nil {
 			return invalidBundle(response), nil
+		}
+		if evaluated.outcome == "deny" || evaluated.outcome == "approval_required" {
+			response.contextualBypassAI = true
+		}
+		if isFallback(rail.Content.Contextual) {
+			if !validFallbackConfiguration(rail) {
+				return invalidBundle(response), nil
+			}
+			if rail.Content.Contextual.Enabled && request.Phase == "tool_call" && evaluated.outcome == "indeterminate" && len(evaluated.unresolved) == 0 {
+				requirement := contextualRequirement{RailVersionID: rail.VersionID, Phase: request.Phase, Fields: rail.Content.Contextual.Fields}
+				response.contextualRequirements = append(response.contextualRequirements, requirement)
+				outcome, summary := s.resolveFallback(rail, request, arguments, result, current, manifest)
+				response.Contextual = append(response.Contextual, summary)
+				evaluated.outcome = outcome
+			}
+		}
+		for _, missing := range evaluated.unresolved {
+			eligible := false
+			if rail.Kind == "policy" && missing.Root == "facts" && len(missing.Path) == 1 {
+				for _, binding := range rail.Content.FactBindings {
+					if binding.FactKey == missing.Path[0] && approvalDataRails[binding.DataRailVersionID] {
+						eligible = true
+						break
+					}
+				}
+			}
+			if !eligible {
+				unapprovedUnresolved = true
+			}
 		}
 		response.MatchedRuleIDs = append(response.MatchedRuleIDs, evaluated.matched...)
 		response.Unresolved = append(response.Unresolved, evaluated.unresolved...)
@@ -314,11 +395,24 @@ func (s *Synchronizer) Evaluate(request EvaluationRequest) (Evaluation, error) {
 			}
 		}
 	}
+	dataApprovalException := len(approvalDataFacts) > 0 && !blockingDataMissing && !unapprovedUnresolved
+	for _, unresolved := range response.Unresolved {
+		if unresolved.Root != "facts" || len(unresolved.Path) != 1 || !approvalDataFacts[unresolved.Path[0]] {
+			dataApprovalException = false
+			break
+		}
+	}
 	switch {
 	case denied:
 		response.Outcome = "deny"
 		response.ReasonCodes = []string{"rail_denied"}
 		response.Unresolved = []UnresolvedField{}
+	case dataApprovalException:
+		response.Outcome = "approval_required"
+		response.ReasonCodes = []string{"approval_required"}
+	case approval && len(response.Unresolved) == 0:
+		response.Outcome = "approval_required"
+		response.ReasonCodes = []string{"approval_required"}
 	case contextMissing:
 		response.Outcome = "additional_context_required"
 		response.ReasonCodes = []string{"trusted_context_missing"}
@@ -345,6 +439,7 @@ func invalidBundle(value Evaluation) Evaluation {
 	value.Unresolved = []UnresolvedField{}
 	value.Facts = nil
 	value.Obligations = nil
+	value.Contextual = nil
 	return value
 }
 
@@ -352,6 +447,9 @@ func evaluateRules(rail railBinding, phase string, args, result map[string]any,
 	attribution Attribution, facts map[string]resolvedFact, trajectory *TrajectorySnapshot,
 	coveredReads map[string]bool) (ruleResult, error) {
 	if len(rail.Content.Rules) == 0 {
+		if rail.Kind == "policy" && rail.Content.Contextual.Enabled && isFallback(rail.Content.Contextual) && validFallbackConfiguration(rail) {
+			return ruleResult{outcome: "indeterminate"}, nil
+		}
 		return ruleResult{}, errors.New("rules are missing")
 	}
 	output := ruleResult{outcome: "indeterminate"}
@@ -433,6 +531,11 @@ func evaluateCondition(raw json.RawMessage, args, result map[string]any, attribu
 		return false, nil, err
 	}
 	switch node.Kind {
+	case "always":
+		if !validAlwaysCondition(raw) {
+			return false, nil, errors.New("action condition is invalid")
+		}
+		return true, nil, nil
 	case "all", "any":
 		if len(node.Conditions) == 0 || len(node.Conditions) > 16 {
 			return false, nil, errors.New("condition is invalid")
@@ -476,6 +579,47 @@ func evaluateCondition(raw json.RawMessage, args, result map[string]any, attribu
 		return !matched, nil, nil
 	case "compare":
 		left, leftMissing := resolveIdentity(node.Left, args, result, attribution, facts, trajectory)
+		if node.Comparison == "matches_destination_v1" {
+			policy, valid := validDestinationComparison(node)
+			if !valid {
+				return false, nil, errors.New("unsupported destination protection")
+			}
+			if len(leftMissing) > 0 {
+				return false, leftMissing, nil
+			}
+			text, ok := left.(string)
+			if !ok {
+				return false, []UnresolvedField{{Root: node.Left.Root, Path: node.Left.Path, Reason: "invalid_type"}}, nil
+			}
+			return matchesDestinationV1(text, policy), nil, nil
+		}
+		if node.Comparison == "matches_credentials_v1" {
+			if !validCredentialComparison(node) {
+				return false, nil, errors.New("unsupported credential protection")
+			}
+			if len(leftMissing) > 0 {
+				return false, leftMissing, nil
+			}
+			text, ok := left.(string)
+			if !ok {
+				return false, []UnresolvedField{{Root: node.Left.Root, Path: node.Left.Path, Reason: "invalid_type"}}, nil
+			}
+			return credentialFormatV1(text), nil, nil
+		}
+		if node.Comparison == "matches_sensitive_v1" {
+			profile, valid := validSensitiveComparison(node)
+			if !valid {
+				return false, nil, errors.New("unsupported sensitive-data protection")
+			}
+			if len(leftMissing) > 0 {
+				return false, leftMissing, nil
+			}
+			text, ok := left.(string)
+			if !ok {
+				return false, []UnresolvedField{{Root: node.Left.Root, Path: node.Left.Path, Reason: "invalid_type"}}, nil
+			}
+			return sensitiveFormatV1(profile, text), nil, nil
+		}
 		var right any
 		var rightMissing []UnresolvedField
 		if node.Right.Kind == "field" {
@@ -606,8 +750,12 @@ func resolveIdentity(f field, args, result map[string]any, attribution Attributi
 		}
 		return value, nil
 	}
-	if f.Root == "facts" && len(f.Path) == 1 {
-		fact, found := facts[f.Path[0]]
+	if (f.Root == "facts" || f.Root == "contextual") && len(f.Path) == 1 {
+		key := f.Path[0]
+		if f.Root == "contextual" {
+			key = "@contextual:" + key
+		}
+		fact, found := facts[key]
 		if found && fact.status == "trusted" {
 			return fact.value, nil
 		}
@@ -615,7 +763,7 @@ func resolveIdentity(f field, args, result map[string]any, attribution Attributi
 		if found {
 			reason = fact.status
 		}
-		return nil, []UnresolvedField{{Root: "facts", Path: f.Path, Reason: reason}}
+		return nil, []UnresolvedField{{Root: f.Root, Path: f.Path, Reason: reason}}
 	}
 	if len(f.Path) == 1 && f.Path[0] == "id" {
 		switch f.Root {
@@ -631,19 +779,7 @@ func resolveIdentity(f field, args, result map[string]any, attribution Attributi
 }
 
 func object(raw json.RawMessage) (map[string]any, error) {
-	if len(raw) == 0 || len(raw) > 64*1024 {
-		return nil, errors.New("object size is invalid")
-	}
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	var value map[string]any
-	if err := decoder.Decode(&value); err != nil || value == nil {
-		return nil, errors.New("object is invalid")
-	}
-	var trailing any
-	if decoder.Decode(&trailing) != io.EOF {
-		return nil, errors.New("object has trailing data")
-	}
-	return value, nil
+	return decodeInputObject(raw)
 }
 
 func contains(values []string, wanted string) bool {
@@ -653,4 +789,34 @@ func contains(values []string, wanted string) bool {
 		}
 	}
 	return false
+}
+
+func validExpectedBundle(expected *ExpectedBundle) bool {
+	return expected == nil || uuidPattern.MatchString(expected.BundleID) && expected.Sequence > 0
+}
+
+// Check before trajectory work, then Evaluate rechecks its selected verified manifest.
+func (s *Synchronizer) checkExpectedBundle(expected *ExpectedBundle) error {
+	if !validExpectedBundle(expected) {
+		return errors.New("prepared configuration is invalid")
+	}
+	if expected == nil {
+		return nil
+	}
+	current := s.Snapshot()
+	if current.BundleValid && current.ActiveBundleID != nil &&
+		(*current.ActiveBundleID != expected.BundleID || current.Sequence != expected.Sequence) {
+		return errConfigurationChanged
+	}
+	return nil
+}
+
+// Action-level rules remain scoped by their signed Rail binding, not a fabricated input field.
+func validAlwaysCondition(raw json.RawMessage) bool {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil || len(fields) != 1 {
+		return false
+	}
+	var kind string
+	return json.Unmarshal(fields["kind"], &kind) == nil && kind == "always"
 }

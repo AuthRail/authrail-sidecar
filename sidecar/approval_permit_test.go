@@ -113,3 +113,68 @@ func TestApprovalPermitRecoveryReadsOnlyExistingClaim(t *testing.T) {
 		t.Fatalf("recovery did not use one read: %d %d", response.Code, reads)
 	}
 }
+
+// Status polling must authenticate, remain read-only and never relay unrelated review details.
+func TestApprovalStatusPreservesExactBindingWithoutClaiming(t *testing.T) {
+	const actionID = "00000000-0000-4000-8000-000000000001"
+	const requestID = "00000000-0000-4000-8000-000000000002"
+	reads := 0
+	wrong := false
+	state := "pending"
+	freshField := true
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reads++
+		if r.URL.Path != "/runtime/deployment/approval-permits/status" || r.Header.Get("Authorization") != "Bearer deployment-secret" {
+			t.Error("status used a permission mutation or wrong credential")
+		}
+		var forwarded approvalClaim
+		if json.NewDecoder(r.Body).Decode(&forwarded) != nil || forwarded.Proof.Signature != "status-only-proof" {
+			t.Error("executor proof changed")
+		}
+		id := actionID
+		if wrong {
+			id = requestID
+		}
+		payload := map[string]any{"actionId": id, "approvalRequestId": requestID, "state": state, "expiresAt": time.Now().Add(-time.Minute), "privateReviewMaterial": "not for the connector"}
+		if freshField {
+			payload["requiresRefresh"] = true
+		}
+		_ = json.NewEncoder(w).Encode(payload)
+	}))
+	defer server.Close()
+	syncer := &Synchronizer{options: Options{ControlPlaneURL: server.URL, Token: "deployment-secret", Client: server.Client()}}
+	claim := approvalClaim{ApprovalRequestID: requestID, ActionID: actionID, InputSHA256: strings.Repeat("a", 64), KeySHA256: strings.Repeat("b", 64), Proof: IdentityProof{IssuedAt: 1, ExpiresAt: 2, Signature: "status-only-proof"}}
+	body, _ := json.Marshal(claim)
+	handler := ApprovalStatusHandler(syncer, strings.Repeat("c", 32))
+	perform := func(auth bool) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodPost, "/approval-permits/status", bytes.NewReader(body))
+		if auth {
+			request.Header.Set("Authorization", "Bearer "+strings.Repeat("c", 32))
+		}
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		return response
+	}
+	if response := perform(false); response.Code != 401 || reads != 0 {
+		t.Fatal("unauthenticated status forwarded")
+	}
+	if response := perform(true); response.Code != 200 || reads != 1 || strings.Contains(response.Body.String(), "privateReviewMaterial") {
+		t.Fatal("status was not bounded metadata")
+	}
+	for _, value := range []string{"permit_issued", "superseded"} {
+		state = value
+		response := perform(true)
+		if response.Code != 200 || !strings.Contains(response.Body.String(), `"requiresRefresh":true`) {
+			t.Fatalf("durable status/freshness lost for %s: %d %s", value, response.Code, response.Body.String())
+		}
+	}
+	freshField = false
+	if response := perform(true); response.Code != 503 {
+		t.Fatal("missing freshness was treated as fresh")
+	}
+	freshField = true
+	wrong = true
+	if response := perform(true); response.Code != 503 || reads != 5 {
+		t.Fatal("unrelated Action status accepted")
+	}
+}

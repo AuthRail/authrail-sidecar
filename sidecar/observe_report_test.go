@@ -6,14 +6,82 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestApplicationConfirmationRestrictsOnlyAllowedRailDecision(t *testing.T) {
+	for _, test := range []struct {
+		name, railOutcome, arguments, approvalID, expectedOutcome, recording string
+		required                                                             bool
+	}{
+		{"manual", "allow", `{"amount":50}`, decisionRequestID, "approval_required", "retained", true},
+		{"automatic", "allow", `{"amount":50}`, "", "allow", "retained", false},
+		{"denied", "deny", `{"amount":50}`, decisionRequestID, "deny", "retained", true},
+		{"missing-context", "allow", `{}`, decisionRequestID, "additional_context_required", "retained", true},
+		{"missing-approval", "allow", `{"amount":50}`, "", "allow", "queued", true},
+		{"invalid-approval", "allow", `{"amount":50}`, "not-an-id", "allow", "queued", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			policy := decisionRail("00000000-0000-4000-8000-000000000012",
+				"00000000-0000-4000-8000-000000000013", "policy", []map[string]any{{
+					"id": "bounded", "when": decisionCondition("lte", 100), "outcome": test.railOutcome}})
+			syncer := decisionSynchronizerMode(t, []map[string]any{policy}, "enforce")
+			value := call(50)
+			value.Arguments = json.RawMessage(test.arguments)
+			local, err := syncer.Evaluate(value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body struct {
+					Report struct {
+						Evaluation Evaluation `json:"evaluation"`
+					} `json:"report"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+				}
+				if body.Report.Evaluation.Outcome != local.Outcome {
+					t.Errorf("application preference changed signed Rail report: %s", body.Report.Evaluation.Outcome)
+				}
+				response := map[string]any{"actionId": "00000000-0000-4000-8000-000000000020",
+					"certificateId": "00000000-0000-4000-8000-000000000021", "replayed": false,
+					"approvalRequired": test.required}
+				if test.approvalID != "" {
+					response["approvalRequestId"] = test.approvalID
+				}
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(response)
+			}))
+			defer server.Close()
+			syncer.options.ControlPlaneURL, syncer.options.Token, syncer.options.Client = server.URL, "deployment-secret", server.Client()
+			encoded, _ := json.Marshal(signedCall(t, syncer, value, "manual-test"))
+			request := httptest.NewRequest(http.MethodPost, "/evaluate", bytes.NewReader(encoded))
+			request.Header.Set("Authorization", "Bearer "+strings.Repeat("a", 32))
+			request.Header.Set("Idempotency-Key", "manual-test")
+			response := httptest.NewRecorder()
+			EvaluationHandler(syncer, strings.Repeat("a", 32)).ServeHTTP(response, request)
+			var decision Evaluation
+			if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &decision) != nil ||
+				decision.Outcome != test.expectedOutcome || decision.RecordingStatus != test.recording {
+				t.Fatalf("unexpected returned authority: HTTP %d %+v", response.Code, decision)
+			}
+			if test.expectedOutcome == "approval_required" && (decision.ApprovalRequestID == nil ||
+				*decision.ApprovalRequestID != decisionRequestID || !strings.Contains(strings.Join(decision.ReasonCodes, ","), "application_confirmation_required")) {
+				t.Fatal("manual confirmation lost its exact approval identity or reason")
+			}
+		})
+	}
+}
 
 func TestClosedKeyReportBecomesVisibleLocalGap(t *testing.T) {
 	syncer := decisionSynchronizer(t, nil)
@@ -139,6 +207,10 @@ func TestEnforceDecisionReportsBothPhasesWithoutExecutionClaim(t *testing.T) {
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Error(err)
+		}
+		// A slow certificate must finish inside the SDK’s ten-second call budget.
+		if body.Report.Phase == "tool_call" {
+			time.Sleep(4500 * time.Millisecond)
 		}
 		phases = append(phases, body.Report.Phase)
 		if body.Report.Evaluation.Mode != "enforce" || body.Report.Evaluation.Enforced ||
@@ -383,5 +455,135 @@ func TestObserveQueueRejectsChangedReportForSameActionAndPhase(t *testing.T) {
 	if _, err := syncer.enqueueObserve(full); err == nil ||
 		len(syncer.observeQueue.Entries) != maxObserveReports {
 		t.Fatal("full queue silently replaced or accepted a report")
+	}
+}
+
+// Immediate reporting and background recovery must not upload the same durable
+// entry concurrently: duplicate signing/retention can consume the call budget.
+func TestObserveDeliveryIsOwnedAcrossForegroundAndRetry(t *testing.T) {
+	policy := decisionRail("00000000-0000-4000-8000-000000000012",
+		"00000000-0000-4000-8000-000000000013", "policy", []map[string]any{{
+			"id": "ordinary", "when": decisionCondition("lte", 100), "outcome": "allow"}})
+	syncer := decisionSynchronizerMode(t, []map[string]any{policy}, "enforce")
+	first := make(chan struct{})
+	duplicate := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			close(first)
+		} else {
+			duplicate <- struct{}{}
+		}
+		<-release
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"actionId":"00000000-0000-4000-8000-000000000020","certificateId":"00000000-0000-4000-8000-000000000021","replayed":false}`))
+	}))
+	defer server.Close()
+	// Release HTTP handlers before httptest.Server waits for their shutdown.
+	defer unblock()
+	syncer.options.ControlPlaneURL = server.URL
+	syncer.options.Token = "deployment-secret"
+	syncer.options.Client = server.Client()
+	value := signedCall(t, syncer, call(50), "owned-delivery")
+	evaluation, err := syncer.Evaluate(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan string, 1)
+	go func() {
+		_, state := syncer.retainObserve(context.Background(), "owned-delivery", value, evaluation, "")
+		done <- state
+	}()
+	select {
+	case <-first:
+	case <-time.After(time.Second):
+		t.Fatal("foreground report did not start")
+	}
+	if syncer.Snapshot().PendingReports != 1 {
+		t.Fatal("in-flight report was not durably queued")
+	}
+	retried := make(chan error, 1)
+	go func() { retried <- syncer.RetryObservations(context.Background()) }()
+	select {
+	case err := <-retried:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-duplicate:
+		t.Fatal("background retry duplicated the foreground upload")
+	case <-time.After(time.Second):
+		t.Fatal("background retry waited on foreground network I/O")
+	}
+	if _, state := syncer.retainObserve(context.Background(), "owned-delivery", value, evaluation, ""); state != "queued" {
+		t.Fatalf("concurrent foreground request inherited permission: %s", state)
+	}
+	unblock()
+	select {
+	case state := <-done:
+		if state != "retained" {
+			t.Fatalf("foreground report: %s", state)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("foreground report did not finish")
+	}
+	if requests.Load() != 1 || syncer.Snapshot().PendingReports != 0 {
+		t.Fatal("delivery was duplicated or left queued")
+	}
+}
+
+func TestObserveRetryReachesTailAfterBlockedOrRejectedHeadAcrossRestart(t *testing.T) {
+	for _, blocked := range []bool{true, false} {
+		t.Run(fmt.Sprintf("blocked-%t", blocked), func(t *testing.T) {
+			syncer := decisionSynchronizer(t, nil)
+			body := json.RawMessage(`{"formatVersion":1,"inputSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","attribution":{"principalId":"staff_123","sessionId":"task_123","resourceId":null},"report":{"operationVersionId":"00000000-0000-4000-8000-000000000008","phase":"tool_call","evaluation":{"requestId":"old"}}}`)
+			for i := 0; i < maxObserveRetryBatch; i++ {
+				entry := queuedObserve{ActionKey: fmt.Sprintf("head-%d", i), Phase: "tool_call", Body: body}
+				if blocked {
+					entry.BlockedReason = "application_key_closed"
+				}
+				if _, err := syncer.enqueueObserve(entry); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := syncer.enqueueObserve(queuedObserve{ActionKey: "valid-tail", Phase: "tool_call", Body: body}); err != nil {
+				t.Fatal(err)
+			}
+			delivered := 0
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Idempotency-Key") != "valid-tail" {
+					w.WriteHeader(http.StatusConflict)
+					return
+				}
+				delivered++
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"actionId":"00000000-0000-4000-8000-000000000020","certificateId":"00000000-0000-4000-8000-000000000021","replayed":false}`))
+			}))
+			defer upstream.Close()
+			syncer.options.ControlPlaneURL, syncer.options.Client = upstream.URL, upstream.Client()
+			_ = syncer.RetryObservations(context.Background())
+			if blocked && delivered != 1 {
+				t.Fatal("blocked head consumed the retry batch")
+			}
+			if !blocked {
+				if delivered != 0 {
+					t.Fatal("initial batch exceeded its limit")
+				}
+				restarted := &Synchronizer{options: syncer.options, state: syncer.state}
+				_ = restarted.RetryObservations(context.Background())
+				syncer = restarted
+			}
+			if delivered != 1 || len(syncer.observeQueue.Entries) != maxObserveRetryBatch {
+				t.Fatal("valid tail did not drain while failed evidence stayed retained")
+			}
+			for _, retained := range syncer.observeQueue.Entries {
+				if retained.ActionKey == "valid-tail" || !bytes.Equal(retained.Body, body) {
+					t.Fatal("retry changed or discarded original report evidence")
+				}
+			}
+		})
 	}
 }

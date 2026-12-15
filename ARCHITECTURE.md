@@ -13,20 +13,30 @@ AuthRail ── signed deployment bundle ──▶ sidecar ◀── signed call
 
 ## Ownership and trust
 
-The executable's `setup` connection step opens this installation's browser sign-in
-page and accepts a proof-bound callback on an ephemeral IPv4 loopback listener.
-The person confirms one deployment. Its temporary setup bearer remains in memory
-and is accepted only by the server's dedicated setup routes. Redirects are refused;
-remote API/sign-in addresses require HTTPS. No provider key or browser cookie is
-transferred to the terminal.
+The operator configures the API origin and supplies the deployment token through
+the process environment or a mounted secret. The sidecar resolves organisation and
+deployment identity through the authenticated HTTPS connection endpoint. It accepts
+neither redirects nor a Rail bundle's self-declared key as initial signing trust.
 
-The terminal creates/reuses an Ed25519 private key and submits only the public PEM.
-Its private directory uses mode 0700 and files mode 0600. A saved connection binds
-that directory to one API origin, organisation and deployment; a different binding,
-unsafe file or different registered key stops setup without overwriting files.
-`connection.json` holds non-secret IDs, signing pins and the public-key fingerprint.
-It contains no setup bearer or deployment credential. This connection step does
-not start a sidecar or establish that an application function has been protected.
+A private connection record binds that API origin, identity and trusted pins to
+the runtime state. It retains only a credential digest, never the token. Unchanged
+credentials can restart offline with the saved binding; replacement credentials
+require live authentication to that same deployment. Existing signing trust changes
+only when the operator supplies reviewed fingerprints explicitly. Invalid state or
+a conflicting identity stops startup instead of resetting it.
+
+The application provisions its own Ed25519 private signing key and registers only
+the public key in Configure. The private key and provider credentials stay with the
+application. The sidecar receives the public key and a separate local adapter token.
+Current/previous application keys retain bounded overlap and queue acknowledgement
+rules. The operator updates mounted secrets under the owning credential/key
+lifecycle; restarting does not issue credentials, revoke consent or replay effects.
+
+The private state directory uses mode 0700 and files mode 0600. Atomic writes fsync
+the replacement file before rename and sync the parent directory. The process lock
+fences concurrent owners of that complete state set. Docker mounts the entire state
+directory on a persistent volume; native process managers retain the same private
+path across restarts and version changes.
 
 | Owner | Responsibility |
 | --- | --- |
@@ -47,6 +57,33 @@ The sidecar reports both the full decision input digest and the canonical
 business arguments digest. The latter stays fixed across a reconciled no-effect
 retry while facts and trajectory are evaluated afresh; each execution receipt
 still binds its own full call digest.
+
+## Contextual fallback
+
+Policy Contextual AI uses the signed business instructions and exact reviewed text
+fields of an approval-enabled Action. The deterministic evaluator runs first for
+each Policy Rail. Its allow, deny or approval decision remains authoritative;
+only an indeterminate Rail without missing deterministic data is eligible for AI.
+An allow from another Rail cannot satisfy that unresolved Rail. A deterministic
+deny or approval avoids further interpretation.
+
+Adapters submit the normal signed evaluation envelope to authenticated
+`POST /contextual-requirements`. The sidecar verifies executor identity, exact
+bundle selection and trajectory before returning a v2 plan containing only
+eligible Rail IDs, phase and fields. It does not disclose the business instructions
+or retain a decision at this stage. Guard disclosure restrictions still apply to
+selected material. The final evaluation retains the ordinary reporting owner.
+
+A v2 reading proof binds organisation, deployment, bundle, Rail, Action version,
+request, phase, input, attribution, selected-material digest and executor key.
+AuthRail signs a bounded finding with an outcome instead of a typed assessment
+answer. The evaluator verifies that same scope and freshness. Trusted uncertainty
+requires approval; absent, invalid or unavailable findings remain closed. No AI
+finding can override a deterministic decision or fill missing ordinary data.
+
+Immutable published v1 assessment Rails retain their typed reader and original
+semantics. The legacy GET plan is confined to those contracts; new fallback
+requests and findings contain no assessment identity or answer schema.
 
 ## Bundle synchronization
 
@@ -118,9 +155,17 @@ active bundle's result-hook coverage. Cross-session, duplicate, changed,
 missing, or incomplete history cannot clear a Guard. An exact earlier read
 may deny even when a Policy would allow.
 
-The ledger is bounded to 128 sessions and 256 read hooks per session. A full
-or lost ledger makes the decision unavailable; do not clear it to recover an
-existing instance. Small typed session values are usable only when listed in
+The private ledger bounds active sessions, outstanding hooks and distinct read
+Operation Versions. Managed sessions use sidecar-issued monotonic generations
+and signed hook sequences. Completed reads compact into ordered verified history
+and a bounded replay checkpoint. Retiring an exact generation atomically removes
+its full history while retaining the issuance watermark, so it cannot reopen.
+Reports and uncertain business effects keep their separate durable owners.
+Legacy histories remain readable. An explicit authenticated migration disables
+new legacy admissions and retires their rows together; ordinary managed admission
+does not change legacy compatibility. A full or lost ledger makes the decision
+unavailable; clearing files does not recover authority. Version2 journals fail
+closed on older binaries and must be preserved when changing matched releases. Small typed session values are usable only when listed in
 the reviewed Operation. Tool results do not establish prior business effects;
 those need authenticated execution receipts.
 
@@ -146,7 +191,9 @@ Before upload, the sidecar writes metadata to a private queue beside its
 state file. It retries after restart and while running. The queue holds at
 most 512 reports and has a 40 MiB file bound. A failed upload remains `queued`;
 a failed or full queue is `unavailable`. Recording failure never blocks an Observe
-function. Each sidecar instance owns its own queue.
+function. Each sidecar instance owns its own queue. Retry selects eligible reports
+in bounded batches and durably rotates attempted entries before delivery, so
+blocked or repeatedly rejected reports cannot starve later evidence.
 
 During application-key rotation, the configured new and previous public keys
 may verify assertions within the bounded overlap. The server can permanently
@@ -161,3 +208,45 @@ Acknowledgement does not create a central Action or certificate.
 Keep the state file and its report queue, gap history, and trajectory ledger
 together on private storage through restart and rollback. Never share a state
 path between instances or reset these files as a recovery shortcut.
+
+## Reading an approval before resuming work
+
+The authenticated local `POST /approval-permits/status` route forwards a fresh
+`authrail.approval.status.v1` executor proof using the deployment credential.
+It returns only matching Action/approval IDs, durable review state, freshness and
+expiry. Pending requests remain visible after their supporting facts expire.
+`permit_issued` identifies an unused permission; `superseded` preserves old review
+history. Missing freshness is unavailable, never assumed fresh. Status polling
+never votes, issues a permit or consumes an approval. Its signature purpose
+is distinct from a claim. The protected application still uses the ordinary SDK
+claim/recovery and retained-start flow before calling a business function.
+
+## Prepared configuration changes
+
+Local evaluation accepts an optional `expectedBundle` containing the bundle ID
+and sequence used for Guard, Data and contextual preparation. A different selected
+verified bundle returns HTTP409 with `configuration_changed` before decision/report
+retention. This is a denial-only condition; it grants no authority and does not
+change signed business input. A customer SDK may prepare again once from original
+input and refresh facts. It never repeats execution start or a business operation.
+The evaluator checks the selected bundle again to cover concurrent synchronization;
+ordinary failure, denial and ambiguous transport errors do not permit this retry.
+
+A read result crossing a bundle renewal keeps its actual result bundle and the
+original call bundle separately in the private trajectory ledger. A central
+retained Enforce result certificate is required for that link: the API checks
+original call freshness, same attempt and current authority generation. Local
+bundle IDs alone cannot establish equivalence. Failed/ambiguous retention leaves
+a history gap and withholds the result. Observe keeps exact bundle continuity.
+
+## Data availability decisions
+
+A selected Data Rail can declare an unavailable outcome independently of Policy
+conditions. Legacy content without that setting keeps its prior behaviour. The
+explicit block option preserves missing-data evidence and stops execution. The
+approval option requires the reviewed Action's approval capability and applies only
+to unavailable or stale source answers. Untrusted identity, account, record or value
+cannot become an approval exception. A trusted read supplies a fact; it grants no
+business permission and cannot override a Policy or Guard denial. The signed report
+retains unresolved source evidence even when an exact availability exception asks
+for human approval.

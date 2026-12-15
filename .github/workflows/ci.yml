@@ -1,20 +1,33 @@
 name: Sidecar CI
 
 on:
-  workflow_call:
-  pull_request:
   push:
     branches: [main, feat/runtime-sidecar]
-  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: sdk-ci-${{ github.workflow }}-${{ github.ref }}
+  group: sidecar-ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  identity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Read distribution version
+        id: version
+        run: |
+          version=$(cat VERSION)
+          [[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || exit 1
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
   native:
     name: Native ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -30,7 +43,7 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
       - name: Check formatting
-        run: test -z "$(gofmt -l cmd internal sidecar docker/launcher)"
+        run: test -z "$(gofmt -l cmd sidecar docker/launcher)"
       - run: go vet ./...
       - run: go test -race ./...
 
@@ -45,13 +58,13 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: AuthRail/authrail-sdk-node
-          ref: f9d6e01ebfc4fa4f34c40102bb35d706b56803f4
+          ref: 517d69f01397e3263e91c6018f28a3f108d9d931
           path: authrail-sdk-node
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: AuthRail/authrail-sdk-go
-          ref: cec1b80097c7a1e9b3f86b45c9556811f4adabec
+          ref: 9e0072324a78f113c5817008f933d0e0eaafae4f
           path: authrail-sdk-go
           persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
@@ -70,7 +83,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: AuthRail/authrail-sdk-python
-          ref: 0511072f2b726e3f74a1bd30158f852ffb49ed1e
+          ref: 80b14fa44571b0c30372c736704c4db9a6a0041b
           path: authrail-sdk-python
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -86,24 +99,62 @@ jobs:
             node --check "$file"
           done
 
-  docker:
-    name: Docker image and protected SDK callbacks
+  distributions:
+    needs: [identity, native]
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [linux, darwin]
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Package native binary with version and revision
+        env:
+          GOOS: ${{ matrix.os }}
+          GOARCH: ${{ matrix.arch }}
+          CGO_ENABLED: '0'
+          VERSION: ${{ needs.identity.outputs.version }}
+        run: sh scripts/package.sh "$VERSION" "$RUNNER_TEMP/native"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: native-${{ matrix.os }}-${{ matrix.arch }}-attempt${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/native/*.tar.gz
+            ${{ runner.temp }}/native/*.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  image:
+    needs: identity
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           path: authrail-sidecar
+          persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: AuthRail/authrail-sdk-node
-          ref: f9d6e01ebfc4fa4f34c40102bb35d706b56803f4
+          ref: 517d69f01397e3263e91c6018f28a3f108d9d931
           path: authrail-sdk-node
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: AuthRail/authrail-sdk-go
-          ref: cec1b80097c7a1e9b3f86b45c9556811f4adabec
+          ref: 9e0072324a78f113c5817008f933d0e0eaafae4f
           path: authrail-sdk-go
           persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
@@ -115,26 +166,44 @@ jobs:
         with:
           go-version: '1.26.x'
           cache: false
-      - run: npm ci
-        working-directory: authrail-sdk-node
-      - run: npm run build
-        working-directory: authrail-sdk-node
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.11'
-      - name: Build candidate image
-        run: >-
-          docker build --build-arg VERSION=ci --build-arg REVISION=${{ github.sha }}
-          -t authrail-sidecar:ci .
-        working-directory: authrail-sidecar
-      - name: Verify image build identity
-        run: |
-          docker run --rm authrail-sidecar:ci --version > /tmp/sidecar-version.json
-          python -c 'import json, os; value=json.load(open("/tmp/sidecar-version.json")); assert value["version"] == "ci"; assert value["revision"] == os.environ["EXPECTED_REVISION"]'
+      - run: npm ci && npm run build
+        working-directory: authrail-sdk-node
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: authrail-sidecar
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          push: false
+          tags: authrail-sidecar:candidate
+          build-args: |
+            VERSION=${{ needs.identity.outputs.version }}
+            REVISION=${{ github.sha }}
+      - name: Verify distribution identity and run container integration
         env:
-          EXPECTED_REVISION: ${{ github.sha }}
-      - run: docker pull node:22-slim
-      - run: python scripts/docker-smoke.py authrail-sidecar:ci
+          VERSION: ${{ needs.identity.outputs.version }}
+          REVISION: ${{ github.sha }}
+          ARCH: ${{ matrix.arch }}
         working-directory: authrail-sidecar
-      - run: python scripts/docker-sdk-smoke.py authrail-sidecar:ci
-        working-directory: authrail-sidecar
+        run: |
+          docker run --rm authrail-sidecar:candidate --version > "$RUNNER_TEMP/version.json"
+          python -c 'import json, os; v=json.load(open(os.environ["RUNNER_TEMP"]+"/version.json")); assert v["version"] == os.environ["VERSION"]; assert v["revision"] == os.environ["REVISION"]'
+          docker pull --platform "linux/$ARCH" node:22-slim
+          python scripts/docker-smoke.py authrail-sidecar:candidate
+          python scripts/docker-sdk-smoke.py authrail-sidecar:candidate
+      - name: Preserve the tested image
+        run: |
+          set -Eeuo pipefail
+          mkdir image
+          docker save authrail-sidecar:candidate | gzip > image/image.tar.gz
+          cd image
+          sha256sum image.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: image-${{ matrix.arch }}-attempt${{ github.run_attempt }}
+          path: image/
+          if-no-files-found: error
+          retention-days: 14

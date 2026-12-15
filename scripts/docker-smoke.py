@@ -26,6 +26,10 @@ const http = require('http'); let sequence = 1;
 const server = http.createServer((req,res) => {
   if (req.url === '/lower') { sequence = 0; res.end(); return; }
   if (req.url === '/offline') { res.end(); server.closeAllConnections(); server.close(); return; }
+  if (req.url === '/runtime/deployment/connection') {
+    if (req.headers.authorization !== 'Bearer isolated-packaging-credential') { res.writeHead(401); res.end(); return; }
+    res.end(JSON.stringify({deployment:{organisationId:'11111111-1111-4111-8111-111111111111',deploymentId:'22222222-2222-4222-8222-222222222222'},trustedSigningKeys:[{sha256:'a'.repeat(64)}]})); return;
+  }
   if (req.url === '/runtime/deployment/configuration') {
     if (req.headers.authorization !== 'Bearer isolated-packaging-credential') {
       res.writeHead(401); res.end(); return;
@@ -75,9 +79,6 @@ try:
                "--mount", "type=bind,src=" + str(token) + ",dst=/run/secrets/token,readonly",
                "-e", "AUTHRAIL_DEPLOYMENT_TOKEN_FILE=/run/secrets/token",
                "-e", "AUTHRAIL_CONTROL_PLANE_URL=http://127.0.0.1:7079",
-               "-e", "AUTHRAIL_ORGANISATION_ID=11111111-1111-4111-8111-111111111111",
-               "-e", "AUTHRAIL_DEPLOYMENT_ID=22222222-2222-4222-8222-222222222222",
-               "-e", "AUTHRAIL_TRUSTED_KEY_SHA256=" + "a" * 64,
                "-e", "AUTHRAIL_SYNC_INTERVAL=1s", image)
         await_sequence()
         config = json.loads(docker("inspect", sidecar).stdout)[0]

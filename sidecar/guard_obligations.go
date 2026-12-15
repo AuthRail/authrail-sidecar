@@ -86,6 +86,10 @@ func validGuardObligation(item GuardObligation, phase string) bool {
 		item.Target.Root != root || len(item.Target.Path) < 1 || len(item.Target.Path) > 8 {
 		return false
 	}
+	if version, builtin := builtinGuardVersion(item.HandlerID); builtin &&
+		(item.Kind != "sanitize" || item.HandlerVersion != version) {
+		return false
+	}
 	for _, part := range item.Target.Path {
 		if !guardSegment.MatchString(part) || part == "__proto__" || part == "prototype" || part == "constructor" {
 			return false
@@ -137,7 +141,7 @@ func collectGuardRequirements(rails []railBinding, phase string) ([]GuardRequire
 			if rule.Phase != phase {
 				continue
 			}
-			if (len(rule.Obligations) > 0 && rail.Content.FormatVersion != 3) || len(rule.Obligations) > 8 || (len(rule.Obligations) > 0 && !guardID.MatchString(rule.ID)) {
+			if (len(rule.Obligations) > 0 && rail.Content.FormatVersion != 3 && rail.Content.FormatVersion != 4) || len(rule.Obligations) > 8 || (len(rule.Obligations) > 0 && !guardID.MatchString(rule.ID)) {
 				return nil, errors.New("invalid Guard requirements")
 			}
 			for _, item := range rule.Obligations {
@@ -208,7 +212,8 @@ func evaluateGuardObligations(requirements []GuardRequirement, evidence []GuardE
 		if status.Status != "conflict" && item.Kind != "isolate" && count == 1 && isString && len(unresolved) == 0 {
 			encoded, _ := json.Marshal(text)
 			digest := sha256.Sum256(encoded)
-			if proof.OutputSHA256 == hex.EncodeToString(digest[:]) {
+			if proof.OutputSHA256 == hex.EncodeToString(digest[:]) &&
+				builtinGuardOutputValid(item.HandlerID, text) {
 				status.Status = "fulfilled"
 				status.InputSHA256 = proof.InputSHA256
 				status.OutputSHA256 = proof.OutputSHA256

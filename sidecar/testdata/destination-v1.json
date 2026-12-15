@@ -1,0 +1,112 @@
+[
+  {
+    "value": "https://example.com",
+    "policy": "https://example.com",
+    "match": true
+  },
+  {
+    "value": "https://EXAMPLE.COM:443/policies?x=1",
+    "policy": "https://example.com",
+    "match": true
+  },
+  {
+    "value": "https://example.com/policies/a?url=https://evil.test",
+    "policy": "https://example.com/policies",
+    "match": true
+  },
+  {
+    "value": "https://example.com/policies-extra",
+    "policy": "https://example.com/policies",
+    "match": false
+  },
+  {
+    "value": "https://sub.example.com",
+    "policy": "https://example.com",
+    "match": false
+  },
+  {
+    "value": "https://sub.example.com",
+    "policy": "https://*.example.com",
+    "match": true
+  },
+  {
+    "value": "https://example.com",
+    "policy": "https://*.example.com",
+    "match": true
+  },
+  {
+    "value": "https://badexample.com",
+    "policy": "https://*.example.com",
+    "match": false
+  },
+  {
+    "value": "https://example.com.evil.test",
+    "policy": "https://*.example.com",
+    "match": false
+  },
+  {
+    "value": "https://example.com@evil.test",
+    "policy": "https://example.com",
+    "match": false
+  },
+  {
+    "value": "https://evil.test@example.com",
+    "policy": "https://example.com",
+    "match": false
+  },
+  {
+    "value": "http://example.com",
+    "policy": "https://example.com",
+    "match": false
+  },
+  {
+    "value": "https://example.com:8443",
+    "policy": "https://example.com",
+    "match": false
+  },
+  {
+    "value": "https://example.com:",
+    "policy": "https://example.com",
+    "match": false
+  },
+  {
+    "value": "https://example.com/%70olicies",
+    "policy": "https://example.com",
+    "match": false
+  },
+  {
+    "value": "https://example.com/policies/../secret",
+    "policy": "https://example.com/policies",
+    "match": false
+  },
+  {
+    "value": "https://example.com/policies//secret",
+    "policy": "https://example.com/policies",
+    "match": false
+  },
+  {
+    "value": "https://example.com/policies%2fsecret",
+    "policy": "https://example.com/policies",
+    "match": false
+  },
+  {
+    "value": "https://example.com./policies",
+    "policy": "https://example.com",
+    "match": false
+  },
+  {
+    "value": "https://127.0.0.1",
+    "policy": "https://example.com",
+    "match": false
+  },
+  {
+    "value": "https://example.com\\@evil.test",
+    "policy": "https://example.com",
+    "match": false
+  },
+  {
+    "value": "https://example.com#fragment",
+    "policy": "https://example.com",
+    "match": false
+  }
+]

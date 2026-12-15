@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -17,6 +16,7 @@ type retainedObserve struct {
 	ActionID          string  `json:"actionId"`
 	CertificateID     string  `json:"certificateId"`
 	ApprovalRequestID *string `json:"approvalRequestId"`
+	ApprovalRequired  bool    `json:"approvalRequired,omitempty"`
 	Replayed          bool    `json:"replayed"`
 }
 
@@ -31,14 +31,54 @@ func (s *Synchronizer) retainObserve(ctx context.Context, actionKey string,
 		evaluation.BundleID == nil || evaluation.Coverage != "evaluated" {
 		return retained, "unavailable"
 	}
-	input, err := observeInputBytes(request)
+	body, err := s.observeIntake(actionKey, request, evaluation)
 	if err != nil {
 		return retained, "unavailable"
+	}
+	entry := queuedObserve{ActionKey: actionKey, Phase: request.Phase, Body: body, Traceparent: traceparent}
+	// Persist before upload so a process crash cannot turn an accepted check into a silent gap.
+	var claimed bool
+	entry, claimed, err = s.enqueueObserveDelivery(entry, true)
+	if err != nil {
+		return retained, "unavailable"
+	}
+	if entry.BlockedReason != "" {
+		return retained, "unavailable"
+	}
+	if !claimed {
+		return retained, "queued"
+	}
+	defer s.releaseObserve(entry)
+	// Enforce must receive a retained Action before the executor can run. Allow
+	// the control plane's signing path a bounded window; Observe stays advisory.
+	deadline := 750 * time.Millisecond
+	if evaluation.Mode == "enforce" {
+		deadline = 8 * time.Second
+	}
+	fastCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deadline)
+	defer cancel()
+	retained, err = s.sendObserve(fastCtx, entry)
+	if err != nil {
+		if errors.Is(err, errExecutorKeyClosed) {
+			_ = s.blockObserve(entry)
+			return retainedObserve{}, "unavailable"
+		}
+		return retainedObserve{}, "queued"
+	}
+	_ = s.acknowledgeObserve(entry)
+	return retained, "retained"
+}
+
+// observeIntake builds metadata only; the caller owns durable retention.
+func (s *Synchronizer) observeIntake(actionKey string, request EvaluationRequest, evaluation Evaluation) ([]byte, error) {
+	input, err := observeInputBytes(request)
+	if err != nil {
+		return nil, errors.New("evaluation report is invalid")
 	}
 	digest := sha256.Sum256(input)
 	effectInput, err := observeEffectInputBytes(request)
 	if err != nil {
-		return retained, "unavailable"
+		return nil, errors.New("evaluation report is invalid")
 	}
 	effectDigest := sha256.Sum256(effectInput)
 	body, err := json.Marshal(struct {
@@ -63,41 +103,15 @@ func (s *Synchronizer) retainObserve(ctx context.Context, actionKey string,
 			Evaluation         Evaluation `json:"evaluation"`
 		}{request.OperationVersionID, request.Phase, evaluation}})
 	if err != nil {
-		return retained, "unavailable"
+		return nil, errors.New("evaluation report is invalid")
 	}
-	entry := queuedObserve{ActionKey: actionKey, Phase: request.Phase, Body: body, Traceparent: traceparent}
-	// Persist before upload so a process crash cannot turn an accepted check into a silent gap.
-	entry, err = s.enqueueObserve(entry)
-	if err != nil {
-		return retained, "unavailable"
-	}
-	if entry.BlockedReason != "" {
-		return retained, "unavailable"
-	}
-	// Enforce must receive a retained Action before the executor can run. Allow
-	// the control plane's signing path a bounded window; Observe stays advisory.
-	deadline := 750 * time.Millisecond
-	if evaluation.Mode == "enforce" {
-		deadline = 2500 * time.Millisecond
-	}
-	fastCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deadline)
-	defer cancel()
-	retained, err = s.sendObserve(fastCtx, entry)
-	if err != nil {
-		if errors.Is(err, errExecutorKeyClosed) {
-			_ = s.blockObserve(entry)
-			return retainedObserve{}, "unavailable"
-		}
-		return retainedObserve{}, "queued"
-	}
-	_ = s.acknowledgeObserve(entry)
-	return retained, "retained"
+	return body, nil
 }
 
 func (s *Synchronizer) sendObserve(ctx context.Context, entry queuedObserve) (retainedObserve, error) {
 	var retained retainedObserve
 	base := strings.TrimRight(s.options.ControlPlaneURL, "/")
-	reportCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	reportCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	httpRequest, err := http.NewRequestWithContext(reportCtx, http.MethodPost,
 		base+"/runtime/deployment/observations", bytes.NewReader(entry.Body))
@@ -120,16 +134,17 @@ func (s *Synchronizer) sendObserve(ctx context.Context, entry queuedObserve) (re
 			var problem struct {
 				Code string `json:"code"`
 			}
-			if json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&problem) == nil &&
+			if decodeControlPlaneResponse(response.Body, 4096, &problem) == nil &&
 				problem.Code == "EXECUTOR_KEY_CLOSED" {
 				return retained, errExecutorKeyClosed
 			}
 		}
 		return retained, errors.New("control plane did not retain the Observe report")
 	}
-	if err := json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&retained); err != nil ||
+	if err := decodeControlPlaneResponse(response.Body, 4096, &retained); err != nil ||
 		!uuidPattern.MatchString(retained.ActionID) ||
 		!uuidPattern.MatchString(retained.CertificateID) ||
+		(retained.ApprovalRequired && retained.ApprovalRequestID == nil) ||
 		(retained.ApprovalRequestID != nil &&
 			!uuidPattern.MatchString(*retained.ApprovalRequestID)) {
 		return retainedObserve{}, errors.New("control plane receipt is invalid")

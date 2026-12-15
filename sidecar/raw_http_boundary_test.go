@@ -3,12 +3,52 @@ package sidecar
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 )
+
+// Individually valid call/result objects must fit the envelope after execution.
+func TestEvaluationEnvelopeAccommodatesBoundedArgumentsAndResult(t *testing.T) {
+	syncer := decisionSynchronizer(t, nil)
+	request := call(50)
+	request.Phase = "tool_result"
+	object := json.RawMessage(`{"padding":"` + strings.Repeat("x", 64*1024-len(`{"padding":""}`)) + `"}`)
+	request.Arguments, request.Result = object, object
+	body, err := json.Marshal(signedCall(t, syncer, request, "bounded-result"))
+	if err != nil || len(body) <= 128*1024 {
+		t.Fatalf("fixture must exceed old envelope bound: %d %v", len(body), err)
+	}
+	server := httptest.NewServer(EvaluationHandler(syncer, "adapter-token"))
+	defer server.Close()
+	post := func(body []byte) int {
+		t.Helper()
+		r, err := http.NewRequest(http.MethodPost, server.URL, bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Header.Set("Authorization", "Bearer adapter-token")
+		r.Header.Set("Idempotency-Key", "bounded-result")
+		response, err := server.Client().Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		_, _ = io.Copy(io.Discard, response.Body)
+		return response.StatusCode
+	}
+	if status := post(body); status != http.StatusOK {
+		t.Fatalf("valid bounded result rejected by envelope: HTTP %d", status)
+	}
+	// Whitespace still consumes the transport budget even after a valid object.
+	oversized := append(append([]byte(nil), body...), bytes.Repeat([]byte(" "), 512*1024-len(body)+1)...)
+	if status := post(oversized); status != http.StatusBadRequest {
+		t.Fatalf("oversized evaluation envelope accepted: HTTP %d", status)
+	}
+}
 
 // The local evaluation listener returns permission, never executes a business effect.
 // This fixture keeps the provider credential behind a separate protected executor.
@@ -229,5 +269,64 @@ func TestRawHTTPDecisionAndProtectedEffectBoundary(t *testing.T) {
 	invokeExecutor(status, decision)
 	if effects != 1 {
 		t.Fatalf("expired bundle caused another effect: %d", effects)
+	}
+}
+
+// A preparation fence must reject a changed bundle before any central report exists.
+func TestPreparedBundleMismatchNeverRetainsDecision(t *testing.T) {
+	policy := decisionRail("00000000-0000-4000-8000-000000000012", "00000000-0000-4000-8000-000000000013", "policy", []map[string]any{{"id": "allow", "phase": "tool_call", "when": decisionCondition("lte", 100), "outcome": "allow"}})
+	syncer := decisionSynchronizerMode(t, []map[string]any{policy}, "enforce")
+	reports := 0
+	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reports++
+		if r.URL.Path != "/runtime/deployment/observations" {
+			t.Error("unexpected remote path")
+		}
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{"actionId": "00000000-0000-4000-8000-000000000020", "certificateId": "00000000-0000-4000-8000-000000000021", "replayed": false})
+	}))
+	defer control.Close()
+	syncer.options.ControlPlaneURL, syncer.options.Token, syncer.options.Client = control.URL, "deployment-secret", control.Client()
+	handler := EvaluationHandler(syncer, "adapter-token")
+	perform := func(request EvaluationRequest) *httptest.ResponseRecorder {
+		request = signedCall(t, syncer, request, "prepared-bundle")
+		body, err := json.Marshal(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		httpRequest := httptest.NewRequest(http.MethodPost, "/evaluate", bytes.NewReader(body))
+		httpRequest.Header.Set("Authorization", "Bearer adapter-token")
+		httpRequest.Header.Set("Idempotency-Key", "prepared-bundle")
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httpRequest)
+		return response
+	}
+	for _, phase := range []string{"tool_call", "tool_result"} {
+		request := call(50)
+		request.Phase = phase
+		if phase == "tool_result" {
+			request.Result = json.RawMessage(`{"status":"done"}`)
+		}
+		for _, expectation := range []ExpectedBundle{{BundleID: decisionRequestID, Sequence: 1}, {BundleID: bundleID, Sequence: 2}} {
+			request.ExpectedBundle = &expectation
+			response := perform(request)
+			if response.Code != 409 || strings.TrimSpace(response.Body.String()) != `{"code":"configuration_changed"}` || reports != 0 || syncer.Snapshot().PendingReports != 0 {
+				t.Fatalf("mismatched preparation retained state: %d %s %d", response.Code, response.Body.String(), reports)
+			}
+		}
+	}
+	request := call(50)
+	request.ExpectedBundle = &ExpectedBundle{BundleID: bundleID, Sequence: 0}
+	if response := perform(request); response.Code != 400 || reports != 0 {
+		t.Fatal("invalid expectation was not rejected")
+	}
+	request.ExpectedBundle = &ExpectedBundle{BundleID: bundleID, Sequence: 1}
+	response := perform(request)
+	if response.Code != 200 || reports != 1 {
+		t.Fatalf("fresh exact preparation failed: %d %s %d", response.Code, response.Body.String(), reports)
+	}
+	var decision Evaluation
+	if json.Unmarshal(response.Body.Bytes(), &decision) != nil || decision.RecordingStatus != "retained" || decision.Outcome != "allow" {
+		t.Fatalf("fresh preparation did not retain exact decision: %s", response.Body.String())
 	}
 }

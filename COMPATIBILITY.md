@@ -9,7 +9,8 @@ checks around every tool or prove an external business effect.
 
 | Component | Version | Install or download |
 | --- | --- | --- |
-| AuthRail sidecar | `0.1.0` | [Native archives and checksums](https://github.com/AuthRail/authrail-sidecar/releases/tag/v0.1.0) for macOS/Linux, amd64/arm64. For Docker, [build from source](docker/README.md). |
+| Sidecar setup/native executable | `0.2.0` | [Native archives and checksums](https://github.com/AuthRail/authrail-sidecar/releases/tag/v0.2.0), revision `1f436c89d52f6e19c778fda561815cb7c27415ea`, macOS/Linux amd64/arm64. |
+| Guided Docker Runtime | Internal version `0.1.0` | Setup pins `ghcr.io/authrail/authrail-sidecar@sha256:cb6e60475146ead55bcec56d5da14fcc75e2bf7e776b584b01ace5426a5356f4`, revision `5547cc5041558aaa23437b484e7a789600de6c5e`. |
 | Node SDK | `0.1.1` | [@authrail/sdk-node on npm](https://www.npmjs.com/package/@authrail/sdk-node): `npm install @authrail/sdk-node@0.1.1` |
 | Python SDK | `0.1.1` | [authrail on PyPI](https://pypi.org/project/authrail/): `python -m pip install authrail==0.1.1` |
 | Go SDK | `v0.1.1` | [Module documentation](https://pkg.go.dev/github.com/AuthRail/authrail-sdk-go): `go get github.com/AuthRail/authrail-sdk-go@v0.1.1` |
@@ -23,8 +24,12 @@ SDK and sidecar version numbers; they do not need to match numerically.
 Native archive checksums and `--version` identify the downloaded sidecar build.
 For a locally built Docker image, retain its source revision and image digest.
 The source-build instructions do not require public container-registry access.
-An uploaded registry image must not be treated as anonymously available until
-its access has been checked.
+The separately published Docker `0.2.0` identity is
+`sha256:5ca550de03a591c42d490374229bca57980b3e000b7b86bb3366174b317b48b4`.
+It is not the guided installer's target. A matching version label does not
+substitute for the selected immutable image or establish an approved upgrade.
+Registry upload does not establish current anonymous availability; check access
+before offering a released installation path.
 
 ## Verification evidence and its limits
 
@@ -88,7 +93,23 @@ executor makes that deployment advisory, even when these tests pass.
 | Node adapter | Observe and Enforce; Observe remains advisory. | `npm test`, package-content checks and the application's protected callback. |
 | Python adapter | Asyncio Observe and Enforce, callable from a script through `asyncio.run`; Observe remains advisory. | Python package checks and the application's protected callback, including saved approval continuation/recovery. |
 | Go adapter | Observe and Enforce; Observe remains advisory. | `go test ./...`, signed sidecar checks and the application's protected function or handler. |
-| Private sidecar state | Disk format 1, accepted sequence protection, report queue and saved session history. | Preserve the entire private state set through restarts and upgrades. |
+| Private sidecar state | Main state format 1 plus separately versioned report, trajectory and gap journals. Current source can write trajectory format 2; older published Runtimes accept format 1. | Preserve the entire state set and verify every journal's read/write compatibility, not only the executable's `stateFormat` field. |
+
+## ENV connection and version changes in current source
+
+Current source removes the interactive installer command family. It resolves
+identity through authenticated `GET /runtime/deployment/connection` and retains
+that API origin, deployment and signing trust in a private `.connection.json` file
+beside the runtime state. This API contract is required for first startup and
+credential replacement. Existing bindings never silently adopt a different
+origin, deployment or signing key. Explicit organisation/deployment environment
+values remain optional assertions for operator integrations; they are not required
+customer setup inputs.
+
+Keep the complete private state set through a version change, including connection,
+report, trajectory and recording-gap journals. A source push does not update any
+previously published native archive, container or SDK. Use a reviewed compatible
+binary/image and the same latest state; do not roll state or credentials back.
 
 ## Verify the application's coverage
 

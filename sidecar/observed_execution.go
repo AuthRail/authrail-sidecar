@@ -67,7 +67,7 @@ func validObservedReceipt(r observedExecutionReceipt) bool {
 	if !uuidPattern.MatchString(r.OperationVersionID) || !uuidPattern.MatchString(r.AttemptID) ||
 		!actionKeyPattern.MatchString(r.ActionKey) || !actionKeyPattern.MatchString(r.ProviderIdempotencyKey) ||
 		!guardDigest.MatchString(r.InputSHA256) || !guardDigest.MatchString(r.KeySHA256) ||
-		(r.ProviderReference != nil && !actionKeyPattern.MatchString(*r.ProviderReference)) ||
+		(r.ProviderReference != nil && !validProviderReference(*r.ProviderReference)) ||
 		r.Proof.IssuedAt <= 0 || r.Proof.ExpiresAt <= r.Proof.IssuedAt || r.Proof.ExpiresAt-r.Proof.IssuedAt > 30 {
 		return false
 	}
@@ -175,7 +175,7 @@ func (s *Synchronizer) sendExecutionOutcome(ctx context.Context, entry queuedExe
 	if response.StatusCode != http.StatusCreated {
 		return retained, errors.New("outcome not retained")
 	}
-	if json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&retained) != nil || !uuidPattern.MatchString(retained.ReceiptID) || !uuidPattern.MatchString(retained.ActionID) {
+	if decodeControlPlaneResponse(response.Body, 4096, &retained) != nil || !uuidPattern.MatchString(retained.ReceiptID) || !uuidPattern.MatchString(retained.ActionID) {
 		return retained, errors.New("outcome response invalid")
 	}
 	retained.RecordingStatus = "retained"
@@ -185,10 +185,19 @@ func (s *Synchronizer) sendExecutionOutcome(ctx context.Context, entry queuedExe
 func (s *Synchronizer) retryExecutionOutcomes(ctx context.Context) error {
 	s.observeMu.Lock()
 	entries := append([]queuedExecutionOutcome{}, s.observeQueue.Outcomes...)
-	s.observeMu.Unlock()
-	if len(entries) > 16 {
-		entries = entries[:16]
+	if len(entries) > maxObserveRetryBatch {
+		entries = entries[:maxObserveRetryBatch]
+		// Outcome reports share the evidence queue's durable fair rotation; this
+		// never invokes the underlying business operation or replaces its identity.
+		next := s.observeQueue
+		next.Outcomes = append(append([]queuedExecutionOutcome{}, next.Outcomes[maxObserveRetryBatch:]...), entries...)
+		if err := s.saveObserveQueueLocked(next); err != nil {
+			s.observeMu.Unlock()
+			return err
+		}
+		s.observeQueue = next
 	}
+	s.observeMu.Unlock()
 	var failed bool
 	for _, entry := range entries {
 		if ctx.Err() != nil {
@@ -230,7 +239,7 @@ func ObservedExecutionReceiptHandler(s *Synchronizer, adapterToken string, telem
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, 4096)
+		r.Body = http.MaxBytesReader(w, r.Body, 32*1024)
 		defer r.Body.Close()
 		decoder := json.NewDecoder(r.Body)
 		decoder.DisallowUnknownFields()

@@ -1,15 +1,21 @@
-# Run the sidecar with Docker
+# Operator-managed Docker installation
 
-Use Docker to build and run the AuthRail sidecar without installing Go on
-your computer. AuthRail holds the reviewed rules and history; the sidecar
-checks calls locally beside your protected application. Complete the
-[AuthRail deployment prerequisites](../README.md#before-you-start) first.
+This recipe runs the current source using environment configuration and mounted
+secrets. No interactive installer or browser sign-in is needed. Your AuthRail API
+must provide the deployment connection endpoint described in the root
+[protocol reference](../PROTOCOL.md#deployment-connection). Previously published
+0.2.0 images predate this flow; do not substitute them for this source build.
 
-You are building **a Docker image from source**, then starting a container
-from that image. Docker compiles the Go source inside a temporary build stage.
-You do not run `go build` on your machine or copy a native binary into Docker.
-There is no published AuthRail image for this setup yet; the tag below names
-an image you build locally, not one you pull from a registry.
+The sidecar runs beside the protected application. AuthRail supplies signed Rails
+and retains reports. Prepare a named deployment in Agents, select published Rails,
+choose Observe or Enforce, create its deployment token and register the application's
+public signing key. The application keeps its private signing key and provider
+credentials. Obtain the API address from your administrator.
+
+The main recipe below builds **a local image from source**, then starts its
+container. Docker compiles Go inside a temporary build stage; you do not run
+`go build` on the host or copy a native binary into the image. A local build
+is not a published artifact.
 
 ## 1. Get the source and build the image
 
@@ -22,12 +28,12 @@ cd authrail-sidecar
 docker build -t authrail-sidecar:development .
 ```
 
-Run the rest of this guide from this repository directory. The trailing `.`
-tells Docker to use this checkout as the build context. The build downloads its
-Go builder image/modules and produces `authrail-sidecar:development` locally.
-It does not start a process, connect to your workspace, or publish the image.
-For a repeatable deployment, check out a reviewed commit before building.
-Native installation is an alternative in the [root README](../README.md#native-build-and-run).
+Run the remaining commands from this repository directory. The trailing `.`
+tells Docker which files to build. Docker downloads its Go builder image and
+modules, then creates the local image `authrail-sidecar:development`. You will
+start that image in step 3. Select the source commit under your team’s change
+process so the build can be reproduced later.
+For a host application, use the [native installation guide](https://docs.authrail.io/docs/native).
 
 The image contains the decision binary, a small credential/health launcher and
 public CA certificates. It runs as UID/GID `10001:10001` without a shell. The
@@ -37,37 +43,33 @@ and a 15-second stop grace period (the process allows five seconds for shutdown)
 
 ## 2. Prepare your AuthRail settings and private files
 
-Follow the root README's [credential preparation](../README.md#prepare-the-application-key-and-local-credentials)
-if you have not created the application key pair and local adapter token yet.
-Use an existing reviewed Observe deployment, its exact deployment credential,
-organisation/deployment IDs, independently verified signing-key fingerprint and
-the protected executor's registered Ed25519 public key. Keep the executor's
-private key and provider credentials exclusively in the protected application.
+The sidecar needs the deployment token and the public key registered for the
+application. The token determines the organisation and deployment; there are no
+separate identity values to enter. On first startup, the sidecar verifies your
+configured API's HTTPS connection and retains its signing trust privately.
+The application keeps its private key and business-provider credentials.
 
-Place the deployment token, a separate random adapter token of at least 32
-characters, and executor public PEM in three private files outside the checkout.
-Files must be readable by UID 10001 in the container. On Linux, provision the
-files with ownership `10001:10001` and mode `0400`, and protect their parent
-directory; Compose file secrets do not automatically fix host permissions.
-Do not make credentials world-readable to solve a mount-permission failure.
-Docker Desktop file sharing may map permissions differently; verify readability
-without printing the files. Never put credentials in build arguments or image layers.
+Preserve any existing state and credentials when changing deployment tooling.
+This Compose project must not replace a previous sidecar's storage with a blank
+volume while requests or reports remain unresolved.
 
-You need three files: the deployment credential from AuthRail, a separate
-random adapter token (at least 32 characters), and the registered executor public
-key. The executor's private key stays with your application. These files are
-created/provisioned by your operator; cloning this repository does not create
-them. Use absolute paths so Compose can mount the intended files.
+Your operator prepares three private files outside the checkout: the deployment
+token, a separate random adapter token of at least 32 characters, and the
+application’s public PEM key. Use absolute paths so Compose mounts the intended
+files. The application’s private key stays with the application.
+
+The sidecar user, UID 10001, must be able to read its mounted files. On Linux,
+use ownership `10001:10001`, mode `0400` and a protected parent directory.
+Compose mounts file secrets but does not repair host ownership. Docker Desktop
+can map permissions differently; check readability without printing secrets.
+Keep access limited to the required user rather than making files world-readable,
+and keep credentials out of build arguments and image layers.
 
 Set these shell variables to the paths and non-secret setup values. Replace
-all placeholders; the API origin comes from your AuthRail installation, and
-the IDs/fingerprint come from its deployment setup:
+all placeholders; the API origin comes from your AuthRail administrator:
 
 ```sh
 export AUTHRAIL_CONTROL_PLANE_URL=https://your-authrail-api.example.com
-export AUTHRAIL_ORGANISATION_ID=YOUR_ORGANISATION_ID
-export AUTHRAIL_DEPLOYMENT_ID=YOUR_DEPLOYMENT_ID
-export AUTHRAIL_TRUSTED_KEY_SHA256=YOUR_VERIFIED_SIGNING_KEY_FINGERPRINT
 export AUTHRAIL_DEPLOYMENT_TOKEN_PATH=/private/runtime/deployment-token
 export AUTHRAIL_ADAPTER_TOKEN_PATH=/private/runtime/adapter-token
 export AUTHRAIL_EXECUTOR_PUBLIC_KEY_PATH=/private/runtime/executor-public.pem
@@ -105,14 +107,10 @@ To rebuild changed source and recreate the container deliberately, use
 `docker compose -p authrail-runtime -f docker/compose.yaml up -d --build`, then
 recreate any executor sharing its network namespace as explained below.
 
-Run these commands from the repository root. The placeholders must be replaced
-with actual setup values. The default image tag is `authrail-sidecar:development`;
-set `AUTHRAIL_SIDECAR_IMAGE` to a reviewed immutable release tag/digest when one
-is available. To build separately:
-
-```sh
-docker build --build-arg VERSION=YOUR_VERSION --build-arg REVISION=YOUR_REVISION -t authrail-sidecar:YOUR_VERSION .
-```
+Run these commands from the repository root. The default local image tag is
+`authrail-sidecar:development`. If you maintain a reviewed compatible registry
+image instead, set `AUTHRAIL_SIDECAR_IMAGE` to its immutable digest and use
+`up -d --no-build`. A source push does not publish an updated image.
 
 Run `python3 scripts/docker-smoke.py` after building to verify the image using
 disposable `authrail-package-*` containers and a volume. The check requires the
@@ -160,12 +158,12 @@ services:
         condition: service_healthy
 ```
 
-The Node/Go adapter in that executor uses `http://127.0.0.1:7078` and its own
-mounted copy of the adapter token. Mount its Ed25519 private key and provider
-credentials only into the executor. This example intentionally does not invent
-an executor image or its application-specific secret configuration. Its real
-authentication, tool interception, effect idempotency and result checks must
-be implemented using the reviewed SDK/HTTP protocol.
+Your application image should include the Node.js, Go or Python SDK around
+the function that performs the work. Configure it to use `http://127.0.0.1:7078`
+and mount its adapter token, private signing key and provider credentials where
+the application expects them. Only that application container needs the private
+key and provider credentials. Follow the SDK guide for caller authentication,
+request checks, provider idempotency and result handling.
 
 Both containers share a network namespace, not a filesystem. They cannot use the
 same listening ports. Publish only your application's necessary ingress ports
@@ -190,7 +188,7 @@ its private Compose DNS address. No provider credentials belong in the sidecar.
 ## Restart, offline recovery and upgrades
 
 The named volume stores the **entire** `/var/lib/authrail` directory, including
-`state.json`, rollback sequence floor, lock, observation queue, trajectory ledger
+`state.json`, connection binding, rollback sequence floor, lock, observation queue, trajectory ledger
 and recording-gap archives. The same volume and credentials must accompany a
 restart. File secrets remain in their protected host locations, mounted read-only.
 Never use `docker compose down -v`, anonymous replacement volumes, a blank state
@@ -212,10 +210,12 @@ before routing calls. Rollback replaces the binary image and retains the latest
 state, never an older queue or lower sequence. If that binary cannot read the
 state, leave Enforce stopped and resolve compatibility rather than resetting it.
 
-An outage can leave bounded reports queued on disk. Enforce SDKs require central
-retention for protected decisions and a retained started receipt before an
-effect, so a cached bundle does not guarantee continued execution. Observe
-remains advisory. A lost completion report requires the protected application's
-provider lookup and reconciliation; restarting the sidecar never retries the
-business operation. Inspect pending/blocked reports and recording gaps after
-recovery. A healthy container never proves that a provider effect occurred.
+During an outage, reports can remain queued on disk. Enforce still waits for
+AuthRail to save permission and the execution-start report, even if the sidecar
+has cached rules. Observe continues running the function. After service returns,
+inspect pending and blocked reports and investigate any recording gaps.
+
+If a completion report was lost, the application needs to check the provider
+and reconcile the outcome before considering another attempt. Restarting the
+sidecar resumes report delivery, not the business operation; the provider’s
+record remains the place to establish its effect independently.
