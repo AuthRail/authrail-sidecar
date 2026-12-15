@@ -149,19 +149,33 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          DOCKERHUB_NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE }}
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
           REGISTRY_USER: ${{ github.actor }}
           VERSION: ${{ needs.prepare.outputs.version }}
           REVISION: ${{ needs.prepare.outputs.sha }}
           CI_ATTEMPT: ${{ needs.prepare.outputs.ci-run-attempt }}
         run: |
-          set -eu
-          image=ghcr.io/authrail/authrail-sidecar
+          set -Eeuo pipefail
+          : "${DOCKERHUB_USERNAME:?Configure the Docker Hub login in the release environment}"
+          : "${DOCKERHUB_TOKEN:?Configure the Docker Hub write token in the release environment}"
+          [[ "$DOCKERHUB_NAMESPACE" =~ ^[a-z0-9][a-z0-9_-]*$ ]]
+          hub="docker.io/$DOCKERHUB_NAMESPACE/authrail-sidecar"
+          images=(ghcr.io/authrail/authrail-sidecar "$hub")
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$REGISTRY_USER" --password-stdin
-          for tag in "$VERSION" "$VERSION-amd64" "$VERSION-arm64"; do
-            if docker manifest inspect "$image:$tag" >/dev/null 2>&1; then
-              echo 'Version already exists; reconcile a partial release before retrying.' >&2
-              exit 1
-            fi
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login docker.io -u "$DOCKERHUB_USERNAME" --password-stdin
+          unset DOCKERHUB_TOKEN
+          for image in "${images[@]}"; do
+            for tag in "$VERSION" "$VERSION-amd64" "$VERSION-arm64"; do
+              if output=$(docker manifest inspect "$image:$tag" 2>&1); then
+                echo "Version already exists at $image:$tag. Reconcile before retrying." >&2
+                exit 1
+              elif ! grep -Eiq 'manifest unknown|no such manifest' <<< "$output"; then
+                echo "Could not verify tag availability at $image:$tag." >&2
+                exit 1
+              fi
+            done
           done
           for directory in artifacts/native-*; do
             (cd "$directory" && sha256sum -c ./*.sha256)
@@ -173,11 +187,28 @@ jobs:
             test "$(docker image inspect authrail-sidecar:candidate --format '{{ index .Config.Labels "org.opencontainers.image.version" }}')" = "$VERSION"
             test "$(docker image inspect authrail-sidecar:candidate --format '{{ .Architecture }}')" = "$arch"
             test "$(docker image inspect authrail-sidecar:candidate --format '{{ .Os }}')" = linux
-            docker tag authrail-sidecar:candidate "$image:$VERSION-$arch"
-            docker push "$image:$VERSION-$arch"
+            docker image inspect authrail-sidecar:candidate --format '{{.Id}}' > "$RUNNER_TEMP/config-$arch"
+            for image in "${images[@]}"; do
+              docker tag authrail-sidecar:candidate "$image:$VERSION-$arch"
+              docker push "$image:$VERSION-$arch"
+            done
           done
-          docker manifest create "$image:$VERSION" "$image:$VERSION-amd64" "$image:$VERSION-arm64"
-          docker manifest push "$image:$VERSION"
-          printf 'AuthRail sidecar %s. Docker image: `%s:%s`. Pin the published image digest for deployment. Native archives include manifests and SHA-256 checksums. See COMPATIBILITY.md for tested integrations.\n' "$VERSION" "$image" "$VERSION" > notes.md
+          for image in "${images[@]}"; do
+            docker manifest create "$image:$VERSION" "$image:$VERSION-amd64" "$image:$VERSION-arm64"
+            docker manifest push "$image:$VERSION"
+          done
+
+          # Use an empty client configuration to exercise the public Docker Hub pull.
+          anonymous=$(mktemp -d)
+          trap 'rm -rf "$anonymous"' EXIT
+          for arch in amd64 arm64; do
+            docker --config "$anonymous" pull --platform "linux/$arch" "$hub:$VERSION"
+            actual=$(docker image inspect "$hub:$VERSION" --platform "linux/$arch" --format '{{.Id}}')
+            test "$actual" = "$(cat "$RUNNER_TEMP/config-$arch")"
+          done
+          docker --config "$anonymous" run --pull=always --platform linux/amd64 --rm "$hub:$VERSION" --version |
+            jq -e --arg v "$VERSION" --arg r "$REVISION" '.version == $v and .revision == $r'
+          printf 'AuthRail sidecar %s. Docker Hub: `%s:%s`. GHCR: `%s:%s`. Native archives include manifests and SHA-256 checksums.\n' \
+            "$VERSION" "$hub" "$VERSION" "${images[0]}" "$VERSION" > notes.md
           gh release create "v$VERSION" --verify-tag --title "v$VERSION" --notes-file notes.md \
             artifacts/native-*/*.tar.gz artifacts/native-*/*.sha256

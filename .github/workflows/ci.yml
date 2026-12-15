@@ -58,13 +58,13 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: AuthRail/authrail-sdk-node
-          ref: f9d6e01ebfc4fa4f34c40102bb35d706b56803f4
+          ref: 517d69f01397e3263e91c6018f28a3f108d9d931
           path: authrail-sdk-node
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: AuthRail/authrail-sdk-go
-          ref: cec1b80097c7a1e9b3f86b45c9556811f4adabec
+          ref: 9e0072324a78f113c5817008f933d0e0eaafae4f
           path: authrail-sdk-go
           persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
@@ -83,7 +83,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: AuthRail/authrail-sdk-python
-          ref: 0511072f2b726e3f74a1bd30158f852ffb49ed1e
+          ref: 80b14fa44571b0c30372c736704c4db9a6a0041b
           path: authrail-sdk-python
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -148,13 +148,13 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: AuthRail/authrail-sdk-node
-          ref: f9d6e01ebfc4fa4f34c40102bb35d706b56803f4
+          ref: 517d69f01397e3263e91c6018f28a3f108d9d931
           path: authrail-sdk-node
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: AuthRail/authrail-sdk-go
-          ref: cec1b80097c7a1e9b3f86b45c9556811f4adabec
+          ref: 9e0072324a78f113c5817008f933d0e0eaafae4f
           path: authrail-sdk-go
           persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6

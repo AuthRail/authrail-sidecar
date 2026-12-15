@@ -154,7 +154,8 @@ func main() {
 	must(err)
 	check(after.Outcome == "approval_required" && effects == 2, "Go restart recovery failed")
 	_, _, err = authrail.RecoverApprovalFrom(ctx, restarted, restored, execute)
-	check(errors.As(err, &blocked) && effects == 2, "Go duplicate start crossed effect boundary")
+	var uncertain *authrail.OutcomeUnknownError
+	check(errors.As(err, &uncertain) && effects == 2 && uncertain.Recovery.AttemptID == restored.Call.RequestID, "Go duplicate start lost the original attempt or repeated the effect")
 	fmt.Println("Go: real sidecar allowed call/result, denial with no effect, persisted permit recovery, and duplicate-start blocking passed.")
 	privateDER, err := x509.MarshalPKCS8PrivateKey(executor)
 	must(err)
@@ -170,7 +171,7 @@ func main() {
 	must(node.Run())
 	mutex.Lock()
 	defer mutex.Unlock()
-	check(reports == 10 && recoveries == 4 && len(starts) == 4, fmt.Sprintf("unexpected fixture transitions reports=%d recoveries=%d starts=%d", reports, recoveries, len(starts)))
+	check(reports == 12 && recoveries == 4 && len(starts) == 5, fmt.Sprintf("unexpected fixture transitions reports=%d recoveries=%d starts=%d", reports, recoveries, len(starts)))
 	fmt.Println("Isolated signed control-plane fixture only: no central persistence or provider-effect acceptance is claimed.")
 }
 

@@ -39,9 +39,14 @@ ordinary push or check-only run cannot publish.
 
 ## Sidecar distribution
 
-Use GitHub environment **release**. The approved registry is
-`ghcr.io/authrail/authrail-sidecar`. Publishing uses the repository's short-lived
-GitHub token with package-write permission, not a stored registry password.
+Use the GitHub environment **release**. The workflow publishes the same CI
+images to GHCR and Docker Hub. Create a public Docker Hub repository named
+`authrail-sidecar` in the company namespace. Set environment variables
+`DOCKERHUB_NAMESPACE` and `DOCKERHUB_USERNAME`, and the environment secret
+`DOCKERHUB_TOKEN` to a token that can push to that repository. GHCR uses the
+workflow's GitHub token. After publishing, the workflow anonymously pulls both
+Docker Hub platforms, compares their image IDs to the saved CI artifacts and
+runs the AMD64 binary's version check before creating the GitHub release.
 
 Push CI builds native archives for Linux/macOS, amd64/arm64, and Docker
 images for Linux amd64/arm64. Native runtime/restart tests run on the CI host
