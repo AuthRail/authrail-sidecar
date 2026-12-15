@@ -9,7 +9,7 @@ Use guided setup from sidecar 0.2.0 with the Go, Node.js and Python SDKs at 0.1.
 | Sidecar 0.3.0 | `0.3.0` | [Native archives](https://github.com/AuthRail/authrail-sidecar/releases/tag/v0.3.0) for macOS and Linux. Docker Hub and GHCR publish Linux amd64/arm64 under the same manifest digest, `sha256:6f46d42d0826e7f7db592dc32e42d5c093229e11a4c8f08b287d541fe4e072e6`. |
 | Earlier guided setup/native executable | `0.2.0` | [Native archives and checksums](https://github.com/AuthRail/authrail-sidecar/releases/tag/v0.2.0), revision `1f436c89d52f6e19c778fda561815cb7c27415ea`, macOS/Linux amd64/arm64. |
 | Guided Docker Runtime | Internal version `0.1.0` | Setup pins `ghcr.io/authrail/authrail-sidecar@sha256:cb6e60475146ead55bcec56d5da14fcc75e2bf7e776b584b01ace5426a5356f4`, revision `5547cc5041558aaa23437b484e7a789600de6c5e`. |
-| Node SDK | `0.2.0` | [@authrail/sdk-node on npm](https://www.npmjs.com/package/@authrail/sdk-node): `npm install @authrail/sdk-node@0.2.0` |
+| Node SDK on npm | `0.1.1` | [@authrail/sdk-node on npm](https://www.npmjs.com/package/@authrail/sdk-node): `npm install @authrail/sdk-node@0.1.1` |
 | Python SDK | `0.2.0` | [authrail on PyPI](https://pypi.org/project/authrail/): `python -m pip install authrail==0.2.0` |
 | Go SDK | `v0.2.0` | [Module documentation](https://pkg.go.dev/github.com/AuthRail/authrail-sdk-go): `go get github.com/AuthRail/authrail-sdk-go@v0.2.0` |
 
