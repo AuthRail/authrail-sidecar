@@ -1,19 +1,17 @@
-# Runtime compatibility and coverage
+# SDK and sidecar versions
 
-Use this reference to choose the sidecar and SDK versions for an application,
-understand the checks behind them, and review the paths your deployment
-protects. A compatible protocol is necessary; it does not automatically place
-checks around every tool or prove an external business effect.
+Use guided setup from sidecar 0.2.0 with the Go, Node.js and Python SDKs at 0.1.1. SDK 0.2.0 uses sidecar 0.3.0 for deployment discovery and signed requests. The table identifies the downloads for each setup.
 
 ## Published components
 
 | Component | Version | Install or download |
 | --- | --- | --- |
-| Sidecar setup/native executable | `0.2.0` | [Native archives and checksums](https://github.com/AuthRail/authrail-sidecar/releases/tag/v0.2.0), revision `1f436c89d52f6e19c778fda561815cb7c27415ea`, macOS/Linux amd64/arm64. |
+| Sidecar 0.3.0 | `0.3.0` | [Native archives](https://github.com/AuthRail/authrail-sidecar/releases/tag/v0.3.0) for macOS and Linux. Docker Hub and GHCR publish Linux amd64/arm64 under the same manifest digest, `sha256:6f46d42d0826e7f7db592dc32e42d5c093229e11a4c8f08b287d541fe4e072e6`. |
+| Earlier guided setup/native executable | `0.2.0` | [Native archives and checksums](https://github.com/AuthRail/authrail-sidecar/releases/tag/v0.2.0), revision `1f436c89d52f6e19c778fda561815cb7c27415ea`, macOS/Linux amd64/arm64. |
 | Guided Docker Runtime | Internal version `0.1.0` | Setup pins `ghcr.io/authrail/authrail-sidecar@sha256:cb6e60475146ead55bcec56d5da14fcc75e2bf7e776b584b01ace5426a5356f4`, revision `5547cc5041558aaa23437b484e7a789600de6c5e`. |
-| Node SDK | `0.1.1` | [@authrail/sdk-node on npm](https://www.npmjs.com/package/@authrail/sdk-node): `npm install @authrail/sdk-node@0.1.1` |
-| Python SDK | `0.1.1` | [authrail on PyPI](https://pypi.org/project/authrail/): `python -m pip install authrail==0.1.1` |
-| Go SDK | `v0.1.1` | [Module documentation](https://pkg.go.dev/github.com/AuthRail/authrail-sdk-go): `go get github.com/AuthRail/authrail-sdk-go@v0.1.1` |
+| Node SDK | `0.2.0` | [@authrail/sdk-node on npm](https://www.npmjs.com/package/@authrail/sdk-node): `npm install @authrail/sdk-node@0.2.0` |
+| Python SDK | `0.2.0` | [authrail on PyPI](https://pypi.org/project/authrail/): `python -m pip install authrail==0.2.0` |
+| Go SDK | `v0.2.0` | [Module documentation](https://pkg.go.dev/github.com/AuthRail/authrail-sdk-go): `go get github.com/AuthRail/authrail-sdk-go@v0.2.0` |
 
 The SDK `0.1.1` tags have the same Runtime implementation as their respective
 `0.1.0` tags. Their changes are documentation, publication workflow and package
@@ -28,8 +26,7 @@ The separately published Docker `0.2.0` identity is
 `sha256:5ca550de03a591c42d490374229bca57980b3e000b7b86bb3366174b317b48b4`.
 It is not the guided installer's target. A matching version label does not
 substitute for the selected immutable image or establish an approved upgrade.
-Registry upload does not establish current anonymous availability; check access
-before offering a released installation path.
+Anonymous pulls of 0.3.0 from both registries reported revision `403ea03`. On Linux arm64 the published image passed readiness, restart and signed callback checks with the Go and Node.js SDKs using a local control-plane fixture.
 
 ## Verification evidence and its limits
 
