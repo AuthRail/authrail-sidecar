@@ -39,7 +39,7 @@ Choose the [Go SDK](https://github.com/AuthRail/authrail-sdk-go), [Node.js SDK](
 
 ## Run multiple instances
 
-On a VM, run the sidecar as a separate process alongside the application. In Kubernetes, put the application and sidecar containers in the same Pod and configure the SDK to use `http://127.0.0.1:7078`. [Kubernetes setup](https://docs.authrail.io/docs/docker#run-in-kubernetes)
+On a VM, run the sidecar as a separate process alongside the application. In Kubernetes, put the application and sidecar containers in the same Pod and configure the SDK to use `http://127.0.0.1:7078`. Route your Service to the application port. Each replica keeps its own claim. [Two-replica Kubernetes example](https://docs.authrail.io/docs/kubernetes)
 
 The customer sidecar is **stateful**. It saves the deployment binding, signed configuration, pending reports and local session history. Pair each application replica with a local sidecar and give each sidecar its own persistent volume. Only one running process can own a given state directory.
 
