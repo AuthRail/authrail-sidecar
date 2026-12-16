@@ -19,6 +19,7 @@ const maxObserveReportBytes = 64 * 1024
 const maxObserveQueueBytes = 40 * 1024 * 1024
 
 type queuedObserve struct {
+	reportRetry
 	ActionKey     string          `json:"actionKey"`
 	Phase         string          `json:"phase"`
 	Body          json.RawMessage `json:"body"`
@@ -71,7 +72,7 @@ func (s *Synchronizer) ensureObserveQueueLocked() error {
 	seen := make(map[string]struct{}, len(state.Entries))
 	for _, entry := range state.Entries {
 		key := entry.ActionKey + "\x00" + entry.Phase
-		if !actionKeyPattern.MatchString(entry.ActionKey) ||
+		if entry.Retries < 0 || entry.Retries > maxReportRetries || entry.NextRetryAt < 0 || !actionKeyPattern.MatchString(entry.ActionKey) ||
 			!validTraceparent(entry.Traceparent) ||
 			(entry.Phase != "tool_call" && entry.Phase != "tool_result") ||
 			validateQueuedObserveBody(entry.Body) != nil ||
@@ -86,7 +87,7 @@ func (s *Synchronizer) ensureObserveQueueLocked() error {
 	outcomeSeen := map[string]bool{}
 	for _, entry := range state.Outcomes {
 		key := outcomeKey(entry.Receipt)
-		if !validObservedReceipt(entry.Receipt) || !validTraceparent(entry.Traceparent) || outcomeSeen[key] {
+		if entry.Retries < 0 || entry.Retries > maxReportRetries || entry.NextRetryAt < 0 || !validObservedReceipt(entry.Receipt) || !validTraceparent(entry.Traceparent) || outcomeSeen[key] {
 			return errors.New("execution outcome queue is invalid")
 		}
 		outcomeSeen[key] = true
@@ -144,13 +145,16 @@ func (s *Synchronizer) enqueueObserveDelivery(entry queuedObserve, claim bool) (
 		if existing.ActionKey == entry.ActionKey && existing.Phase == entry.Phase {
 			existingFingerprint, _ := stableObserveFingerprint(existing.Body)
 			if existingFingerprint == newFingerprint {
-				return existing, claim && s.claimObserveLocked(existing), nil
+				return existing, false, nil
 			}
 			return queuedObserve{}, false, errors.New("Observe action key and phase already have different queued input")
 		}
 	}
 	if len(s.observeQueue.Entries)+len(s.observeQueue.Outcomes) >= maxObserveReports || len(entry.Body) > maxObserveReportBytes {
 		return queuedObserve{}, false, errors.New("Observe report queue is full")
+	}
+	if claim {
+		entry.schedule(s.retryNow())
 	}
 	next := s.observeQueue
 	next.Entries = append(append([]queuedObserve{}, s.observeQueue.Entries...), entry)
@@ -161,33 +165,31 @@ func (s *Synchronizer) enqueueObserveDelivery(entry queuedObserve, claim bool) (
 	return entry, claim && s.claimObserveLocked(entry), nil
 }
 
-func observeDeliveryKey(entry queuedObserve) string { return entry.ActionKey + "\x00" + entry.Phase }
+func observeDeliveryKey(entry queuedObserve) string { return decisionRetryID(entry) }
 
 // Caller holds observeMu. No queue lock is held during the HTTP request.
 func (s *Synchronizer) claimObserveLocked(entry queuedObserve) bool {
 	if entry.BlockedReason != "" {
 		return false
 	}
-	key := observeDeliveryKey(entry)
-	if s.observeInFlight[key] {
+	if entry.Phase == "tool_result" && s.decisionPendingLocked(entry.ActionKey, true) {
 		return false
 	}
-	if s.observeInFlight == nil {
-		s.observeInFlight = make(map[string]bool)
-	}
-	s.observeInFlight[key] = true
-	return true
+	return s.claimReportLocked(decisionRetryID(entry))
 }
 
-func (s *Synchronizer) claimQueuedObserve(entry queuedObserve) bool {
+func (s *Synchronizer) claimQueuedObserve(entry queuedObserve) (bool, error) {
 	s.observeMu.Lock()
 	defer s.observeMu.Unlock()
 	for _, current := range s.observeQueue.Entries {
 		if current.ActionKey == entry.ActionKey && current.Phase == entry.Phase && bytes.Equal(current.Body, entry.Body) {
-			return s.claimObserveLocked(current)
+			if current.Phase == "tool_result" && s.decisionPendingLocked(current.ActionKey, true) {
+				return false, nil
+			}
+			return s.updateRetryLocked(decisionRetryID(current), false)
 		}
 	}
-	return false
+	return false, nil
 }
 
 func (s *Synchronizer) releaseObserve(entry queuedObserve) {
@@ -282,24 +284,17 @@ func (s *Synchronizer) RetryObservations(ctx context.Context) error {
 		return err
 	}
 	entries := make([]queuedObserve, 0, maxObserveRetryBatch)
-	remaining := make([]queuedObserve, 0, len(s.observeQueue.Entries))
 	for _, entry := range s.observeQueue.Entries {
-		if len(entries) < maxObserveRetryBatch && entry.BlockedReason == "" && !s.observeInFlight[observeDeliveryKey(entry)] {
-			entries = append(entries, entry)
-		} else {
-			remaining = append(remaining, entry)
+		if entry.BlockedReason != "" || !entry.due(s.retryNow()) || s.observeInFlight[decisionRetryID(entry)] {
+			continue
 		}
-	}
-	if len(entries) > 0 && len(remaining) > 0 {
-		// Persist rotation before dispatch: rejected head entries must not starve
-		// later evidence, including after a restart. Reports themselves stay exact.
-		next := s.observeQueue
-		next.Entries = append(remaining, entries...)
-		if err := s.saveObserveQueueLocked(next); err != nil {
-			s.observeMu.Unlock()
-			return err
+		if entry.Phase == "tool_result" && s.decisionPendingLocked(entry.ActionKey, true) {
+			continue
 		}
-		s.observeQueue = next
+		entries = append(entries, entry)
+		if len(entries) == maxObserveRetryBatch {
+			break
+		}
 	}
 	s.observeMu.Unlock()
 	var failed bool
@@ -310,7 +305,11 @@ func (s *Synchronizer) RetryObservations(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if !s.claimQueuedObserve(entry) {
+		claimed, err := s.claimQueuedObserve(entry)
+		if err != nil {
+			return err
+		}
+		if !claimed {
 			continue
 		}
 		if err := func() error {

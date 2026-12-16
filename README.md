@@ -15,18 +15,18 @@ For a local rule check, the SDK sends the function arguments and result to the s
 
 The sidecar polls AuthRail for signed rules every five seconds by default. Between updates it uses its verified local copy. If a refresh fails, the cached rules retain their original expiry. An Enforce operation that needs an upstream acknowledgement still depends on that acknowledgement.
 
-## Install sidecar 0.3.0
+## Install sidecar 0.4.0
 
 **Docker.** Pull the Linux image and check its version. Docker selects the amd64 or arm64 build for your machine.
 
 ```sh
-docker pull authrail/authrail-sidecar:0.3.0
-docker run --rm authrail/authrail-sidecar:0.3.0 --version
+docker pull authrail/authrail-sidecar:0.4.0
+docker run --rm authrail/authrail-sidecar:0.4.0 --version
 ```
 
-The same release is available as `ghcr.io/authrail/authrail-sidecar:0.3.0`. Use the [Compose guide](docker/README.md) to start the sidecar and check readiness.
+The same release is available as `ghcr.io/authrail/authrail-sidecar:0.4.0`. Use the [Compose guide](docker/README.md) to start the sidecar and check readiness.
 
-**Native.** Download the [release archive](https://github.com/AuthRail/authrail-sidecar/releases/tag/v0.3.0) for your operating system and CPU, verify its checksum, extract it and run `./authrail-sidecar --version`.
+**Native.** Download the [release archive](https://github.com/AuthRail/authrail-sidecar/releases/tag/v0.4.0) for your operating system and CPU, verify its checksum, extract it and run `./authrail-sidecar --version`.
 
 ## Connect an application
 

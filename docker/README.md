@@ -1,6 +1,6 @@
 # Run the AuthRail sidecar with Docker Compose
 
-Run sidecar 0.3.0 from Docker Hub or GHCR with mounted deployment credentials. The API must support the [deployment connection protocol](../PROTOCOL.md#deployment-connection).
+Run sidecar 0.4.0 from Docker Hub or GHCR with mounted deployment credentials. The API must support the [deployment connection protocol](../PROTOCOL.md#deployment-connection).
 
 The sidecar runs beside the protected application. AuthRail supplies signed Rails
 and retains reports. Prepare a named deployment in Agents, select published Rails,
@@ -13,14 +13,14 @@ credentials. Obtain the API address from your administrator.
 With Docker Engine or Docker Desktop running, pull the release and select it for Compose.
 
 ```sh
-export AUTHRAIL_SIDECAR_IMAGE=authrail/authrail-sidecar:0.3.0
+export AUTHRAIL_SIDECAR_IMAGE=authrail/authrail-sidecar:0.4.0
 docker pull "$AUTHRAIL_SIDECAR_IMAGE"
 docker run --rm "$AUTHRAIL_SIDECAR_IMAGE" --version
-git clone --branch v0.3.0 --depth 1 https://github.com/AuthRail/authrail-sidecar.git
+git clone --branch v0.4.0 --depth 1 https://github.com/AuthRail/authrail-sidecar.git
 cd authrail-sidecar
 ```
 
-For GHCR, set the image to `ghcr.io/authrail/authrail-sidecar:0.3.0`. Run the remaining commands from the checkout containing `docker/compose.yaml`.
+For GHCR, set the image to `ghcr.io/authrail/authrail-sidecar:0.4.0`. Run the remaining commands from the checkout containing `docker/compose.yaml`.
 
 ## 2. Prepare your AuthRail settings and private files
 

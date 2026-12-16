@@ -51,9 +51,9 @@ func (s *Synchronizer) retainObserve(ctx context.Context, actionKey string,
 	defer s.releaseObserve(entry)
 	// Enforce must receive a retained Action before the executor can run. Allow
 	// the control plane's signing path a bounded window; Observe stays advisory.
-	deadline := 750 * time.Millisecond
+	deadline := time.Second
 	if evaluation.Mode == "enforce" {
-		deadline = 8 * time.Second
+		deadline = 5 * time.Second
 	}
 	fastCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deadline)
 	defer cancel()

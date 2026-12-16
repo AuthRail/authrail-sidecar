@@ -30,6 +30,7 @@ type observedExecutionReceipt struct {
 }
 
 type queuedExecutionOutcome struct {
+	reportRetry
 	Receipt     observedExecutionReceipt `json:"receipt"`
 	Traceparent string                   `json:"traceparent,omitempty"`
 }
@@ -109,29 +110,36 @@ func outcomeFingerprint(r observedExecutionReceipt) string {
 }
 
 func (s *Synchronizer) enqueueExecutionOutcome(entry queuedExecutionOutcome) error {
+	_, err := s.enqueueOutcomeDelivery(entry, false)
+	return err
+}
+func (s *Synchronizer) enqueueOutcomeDelivery(entry queuedExecutionOutcome, immediate bool) (bool, error) {
 	s.observeMu.Lock()
 	defer s.observeMu.Unlock()
 	if err := s.ensureObserveQueueLocked(); err != nil {
-		return err
+		return false, err
 	}
 	for _, existing := range s.observeQueue.Outcomes {
 		if outcomeKey(existing.Receipt) == outcomeKey(entry.Receipt) {
 			if outcomeFingerprint(existing.Receipt) == outcomeFingerprint(entry.Receipt) {
-				return nil
+				return false, nil
 			}
-			return errors.New("execution outcome conflicts with queued evidence")
+			return false, errors.New("execution outcome conflicts with queued evidence")
 		}
 	}
 	if len(s.observeQueue.Entries)+len(s.observeQueue.Outcomes) >= maxObserveReports {
-		return errors.New("report queue is full")
+		return false, errors.New("report queue is full")
+	}
+	if immediate {
+		entry.schedule(s.retryNow())
 	}
 	next := s.observeQueue
 	next.Outcomes = append(append([]queuedExecutionOutcome{}, next.Outcomes...), entry)
 	if err := s.saveObserveQueueLocked(next); err != nil {
-		return err
+		return false, err
 	}
 	s.observeQueue = next
-	return nil
+	return immediate && !s.decisionPendingLocked(entry.Receipt.ActionKey, false) && s.claimReportLocked(executionRetryID(entry)), nil
 }
 
 func (s *Synchronizer) acknowledgeExecutionOutcome(entry queuedExecutionOutcome) error {
@@ -184,18 +192,15 @@ func (s *Synchronizer) sendExecutionOutcome(ctx context.Context, entry queuedExe
 
 func (s *Synchronizer) retryExecutionOutcomes(ctx context.Context) error {
 	s.observeMu.Lock()
-	entries := append([]queuedExecutionOutcome{}, s.observeQueue.Outcomes...)
-	if len(entries) > maxObserveRetryBatch {
-		entries = entries[:maxObserveRetryBatch]
-		// Outcome reports share the evidence queue's durable fair rotation; this
-		// never invokes the underlying business operation or replaces its identity.
-		next := s.observeQueue
-		next.Outcomes = append(append([]queuedExecutionOutcome{}, next.Outcomes[maxObserveRetryBatch:]...), entries...)
-		if err := s.saveObserveQueueLocked(next); err != nil {
-			s.observeMu.Unlock()
-			return err
+	entries := make([]queuedExecutionOutcome, 0, maxObserveRetryBatch)
+	for _, entry := range s.observeQueue.Outcomes {
+		if entry.due(s.retryNow()) && !s.observeInFlight[executionRetryID(entry)] &&
+			!s.decisionPendingLocked(entry.Receipt.ActionKey, false) {
+			entries = append(entries, entry)
+			if len(entries) == maxObserveRetryBatch {
+				break
+			}
 		}
-		s.observeQueue = next
 	}
 	s.observeMu.Unlock()
 	var failed bool
@@ -203,10 +208,24 @@ func (s *Synchronizer) retryExecutionOutcomes(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		s.observeMu.Lock()
+		if s.decisionPendingLocked(entry.Receipt.ActionKey, false) {
+			s.observeMu.Unlock()
+			continue
+		}
+		claimed, saveErr := s.updateRetryLocked(executionRetryID(entry), false)
+		s.observeMu.Unlock()
+		if saveErr != nil {
+			failed = true
+		}
+		if !claimed {
+			continue
+		}
 		attempt, cancel := context.WithTimeout(ctx, 3*time.Second)
 		retained, err := s.sendExecutionOutcome(attempt, entry)
 		cancel()
 		if err != nil {
+			s.releaseReport(executionRetryID(entry))
 			failed = true
 			continue
 		}
@@ -214,6 +233,7 @@ func (s *Synchronizer) retryExecutionOutcomes(ctx context.Context) error {
 		if s.acknowledgeExecutionOutcome(entry) != nil {
 			failed = true
 		}
+		s.releaseReport(executionRetryID(entry))
 	}
 	if failed {
 		return errors.New("execution outcomes remain queued")
@@ -258,11 +278,19 @@ func ObservedExecutionReceiptHandler(s *Synchronizer, adapterToken string, telem
 			return
 		}
 		entry := queuedExecutionOutcome{Receipt: receipt, Traceparent: traceparent}
-		if s.enqueueExecutionOutcome(entry) != nil {
+		claimed, queueErr := s.enqueueOutcomeDelivery(entry, true)
+		if queueErr != nil {
 			w.WriteHeader(http.StatusConflict)
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 750*time.Millisecond)
+		if !claimed {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(map[string]string{"recordingStatus": "queued"})
+			return
+		}
+		defer s.releaseReport(executionRetryID(entry))
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), time.Second)
 		defer cancel()
 		retained, err := s.sendExecutionOutcome(ctx, entry)
 		w.Header().Set("Content-Type", "application/json")
