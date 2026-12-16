@@ -70,10 +70,11 @@ func TestObservedOutcomeQueueSurvivesRestartAndAuthenticatesEvidence(t *testing.
 	}
 	restarted := &Synchronizer{options: options}
 	ready = true
+	restarted.options.Now = func() time.Time { return time.UnixMilli(syncer.observeQueue.Outcomes[0].NextRetryAt) }
 	if err := restarted.RetryObservations(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(restarted.observeQueue.Outcomes) != 0 || sends != 3 {
+	if len(restarted.observeQueue.Outcomes) != 0 || sends != 2 {
 		t.Fatalf("delivery not drained: %d %d", len(restarted.observeQueue.Outcomes), sends)
 	}
 }
@@ -111,10 +112,52 @@ func TestObservedOutcomeRetryRotationSurvivesRestartWithoutDroppingFailedEvidenc
 		t.Fatal("initial batch exceeded its limit")
 	}
 	restarted := &Synchronizer{options: syncer.options, state: syncer.state}
-	if err := restarted.RetryObservations(context.Background()); err == nil {
-		t.Fatal("remaining failed reports were hidden")
+	if err := restarted.RetryObservations(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 	if delivered != 1 || len(restarted.observeQueue.Outcomes) != maxObserveRetryBatch {
 		t.Fatal("valid outcome tail starved or failed evidence was discarded")
 	}
+	// Give every retained report four more opportunities after its first retry.
+	now := restarted.retryNow()
+	restarted.options.Now = func() time.Time { return now }
+	for i := 1; i < maxReportRetries; i++ {
+		now = now.Add(time.Hour)
+		if err := restarted.RetryObservations(context.Background()); err == nil {
+			t.Fatal("expected the upstream to reject due receipts")
+		}
+	}
+	afterRestart := &Synchronizer{options: restarted.options}
+	exhausted, err := afterRestart.exhaustedReports()
+	if err != nil || len(exhausted) != maxObserveRetryBatch {
+		t.Fatalf("exhausted report IDs were not retained: %d, %v", len(exhausted), err)
+	}
+	now = now.Add(time.Hour)
+	if err := afterRestart.RetryObservations(context.Background()); err != nil {
+		t.Fatal("exhausted reports were retried automatically", err)
+	}
+	const operator = "private-operator-token-used-by-test"
+	handler := OperatorGapHandler(afterRestart, operator)
+	body, err := json.Marshal(map[string]string{"id": exhausted[0]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, auth := range []string{"wrong", operator} {
+		request := httptest.NewRequest(http.MethodPost, "/reports/resume", bytes.NewReader(body))
+		request.Header.Set("Authorization", "Bearer "+auth)
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if auth != operator && response.Code != http.StatusUnauthorized ||
+			auth == operator && response.Code != http.StatusNoContent {
+			t.Fatalf("unexpected operator resume response: %d", response.Code)
+		}
+	}
+	if err := afterRestart.RetryObservations(context.Background()); err == nil {
+		t.Fatal("resumed receipt did not get a fresh delivery attempt")
+	}
+	remaining, err := afterRestart.exhaustedReports()
+	if err != nil || len(remaining) != len(exhausted)-1 {
+		t.Fatal("resuming one receipt changed another receipt's retry budget")
+	}
+
 }

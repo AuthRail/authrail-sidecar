@@ -161,6 +161,8 @@ func main() {
 	}
 	if operatorToken != "" {
 		handler := sidecar.OperatorGapHandler(synchronizer, operatorToken)
+		mux.Handle("GET /reports/exhausted", handler)
+		mux.Handle("POST /reports/resume", handler)
 		mux.Handle("GET /observations/gaps", handler)
 		mux.Handle("GET /observations/gaps/history", handler)
 		mux.Handle("POST /observations/gaps/acknowledgements", handler)
@@ -179,7 +181,7 @@ func main() {
 		runtimeLogs.RecordServiceEvent("configuration_sync_failed")
 	}
 	go func() {
-		retryTicker := time.NewTicker(15 * time.Second)
+		retryTicker := time.NewTicker(time.Second)
 		defer retryTicker.Stop()
 		for {
 			if err := telemetry.Run(ctx, "retry_reports", synchronizer.RetryObservations); err != nil && ctx.Err() == nil {

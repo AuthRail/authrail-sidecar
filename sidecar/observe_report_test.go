@@ -405,6 +405,7 @@ func TestObserveReportSurvivesRestartAndRetriesWithoutToolPayload(t *testing.T) 
 	restarted := &Synchronizer{options: syncer.options, state: syncer.state}
 	restarted.options.ControlPlaneURL = recovered.URL
 	restarted.options.Client = recovered.Client()
+	restarted.options.Now = func() time.Time { return time.UnixMilli(syncer.observeQueue.Entries[0].NextRetryAt) }
 	if err := restarted.RetryObservations(request.Context()); err != nil {
 		t.Fatal(err)
 	}

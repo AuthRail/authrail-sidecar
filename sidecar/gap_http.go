@@ -23,6 +23,29 @@ func OperatorGapHandler(s *Synchronizer, operatorToken string) http.Handler {
 			return
 		}
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/reports/exhausted":
+			ids, err := s.exhaustedReports()
+			if err != nil {
+				gapUnavailable(w)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string][]string{"reports": ids})
+		case r.Method == http.MethodPost && r.URL.Path == "/reports/resume":
+			var input struct {
+				ID string `json:"id"`
+			}
+			d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
+			d.DisallowUnknownFields()
+			if d.Decode(&input) != nil || input.ID == "" || d.Decode(new(any)) != io.EOF {
+				gapError(w, 400, "Invalid report ID.")
+				return
+			}
+			if err := s.resumeReport(input.ID); err != nil {
+				gapError(w, 409, "Report could not be resumed.")
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+
 		case r.Method == http.MethodGet && r.URL.Path == "/observations/gaps":
 			gaps, err := s.ReviewObservationGaps()
 			if err != nil {

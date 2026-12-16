@@ -153,3 +153,9 @@ it locally with a reason. This keeps the explanation without creating an
 Action or certificate for a report AuthRail never received. Preserve the queue
 and session ledger while investigating rather than clearing them to remove
 a health warning.
+
+## Resume a paused report
+
+A failed decision upload remains in the sidecar’s private state directory. Each report gets five automatic retries, starting at about five seconds with exponential backoff and jitter. Another request can deliver while this one waits. Reports for the same action keep their dependency order.
+
+If delivery still fails, restore connectivity and use the operator bearer token on the affected instance. `GET /reports/exhausted` lists the paused report IDs. Send one ID in a JSON body such as `{"id":"<report ID>"}` to `POST /reports/resume`. HTTP 204 means the worker can try that report again. Resuming reports never replays a provider call.
