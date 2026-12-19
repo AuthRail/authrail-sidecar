@@ -231,6 +231,18 @@ func (h *HostedEvaluator) evaluate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	configuration, err := h.configuration(request)
+	if h.telemetry != nil && h.telemetry.cache != nil {
+		outcome := "hit"
+		switch {
+		case errors.Is(err, errHostedMiss):
+			outcome = "miss"
+		case err != nil:
+			outcome = "rejected"
+		case request.Configuration != "":
+			outcome = "supplied"
+		}
+		h.telemetry.recordLookup(r.Context(), outcome)
+	}
 	if errors.Is(err, errHostedMiss) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(409)
@@ -271,6 +283,9 @@ func (h *HostedEvaluator) evaluate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if evaluation.Coverage != "evaluated" {
+		if h.telemetry != nil {
+			h.telemetry.RecordDecision(r.Context(), evaluation, request.Request.Phase)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(struct {
 			HostedBinding

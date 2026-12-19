@@ -1,13 +1,17 @@
 package sidecar
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
+	collectormetrics "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	collectortrace "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	"google.golang.org/protobuf/proto"
 )
@@ -95,4 +99,111 @@ func containsBytes(haystack, needle []byte) bool {
 		}
 	}
 	return false
+}
+
+func TestHostedSignalExportAndShutdown(t *testing.T) {
+	t.Setenv("OTEL_SERVICE_NAME", "")
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "deployment.environment.name=staging")
+	traces, metrics := make(chan []byte, 8), make(chan []byte, 8)
+	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if bytes.Contains(body, []byte("must-not-export")) {
+			t.Error("untrusted request material in export")
+		}
+		switch r.URL.Path {
+		case "/v1/traces":
+			traces <- body
+		case "/v1/metrics":
+			metrics <- body
+		default:
+			t.Errorf("unexpected export path %q", r.URL.Path)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer collector.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	tel, err := NewHostedTelemetry(ctx, collector.URL, "1.2.3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := tel.WrapHTTP("hosted", NewHostedEvaluator(tel).Handler())
+	input := hostedRequest{HostedBinding: HostedBinding{organisationID, deploymentID, bundleID, 1, strings.Repeat("f", 64)},
+		ActionKey: "must-not-export", ExecutorPublicKeys: []string{"must-not-export"}, TrustedPins: []string{"must-not-export"}}
+	body, _ := json.Marshal(input)
+	for i := 0; i < 65; i++ {
+		req := httptest.NewRequest("POST", "/evaluate?must-not-export", bytes.NewReader(body))
+		req.Header.Set("traceparent", "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01")
+		req.Header.Set("tracestate", "secret=must-not-export")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("expected cache miss, got %d", rec.Code)
+		}
+	}
+	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/health/live", nil))
+	tel.RecordDecision(ctx, Evaluation{Mode: "enforce", Outcome: "must-not-export", Coverage: "unavailable"}, "tool_call")
+	if err := tel.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for len(traces) > 0 {
+		var export collectortrace.ExportTraceServiceRequest
+		if err := proto.Unmarshal(<-traces, &export); err != nil {
+			t.Fatal(err)
+		}
+		for _, group := range export.ResourceSpans {
+			for _, scope := range group.ScopeSpans {
+				for _, span := range scope.Spans {
+					count++
+					if span.Name != "sidecar.hosted.evaluate" || span.TraceState != "" || len(span.ParentSpanId) != 8 {
+						t.Fatalf("unexpected hosted span %v", span)
+					}
+				}
+			}
+		}
+	}
+	if count != 65 {
+		t.Fatalf("got %d evaluation spans, want 65", count)
+	}
+	if len(metrics) == 0 {
+		t.Fatal("shutdown did not flush metrics")
+	}
+	var export collectormetrics.ExportMetricsServiceRequest
+	if err := proto.Unmarshal(<-metrics, &export); err != nil {
+		t.Fatal(err)
+	}
+	group := export.ResourceMetrics[0]
+	res := map[string]string{}
+	for _, attr := range group.Resource.Attributes {
+		res[attr.Key] = attr.Value.GetStringValue()
+	}
+	if res["service.name"] != "authrail-hosted-sidecar" || res["service.version"] != "1.2.3" || res["deployment.environment.name"] != "staging" || res["service.instance.id"] == "" {
+		t.Fatalf("missing resource identities: %v", res)
+	}
+	seen := map[string]bool{}
+	for _, scope := range group.ScopeMetrics {
+		for _, m := range scope.Metrics {
+			seen[m.Name] = true
+			switch m.Name {
+			case "authrail.sidecar.duration":
+				if m.Unit != "ms" || m.GetHistogram().DataPoints[0].Count != 65 {
+					t.Fatal("unexpected latency count")
+				}
+			case "authrail.sidecar.configuration.lookups", "authrail.sidecar.requests":
+				if m.GetSum().DataPoints[0].GetAsInt() != 65 {
+					t.Fatalf("wrong count for %s", m.Name)
+				}
+			case "authrail.sidecar.decisions":
+				if !strings.Contains(m.String(), "unavailable") || !strings.Contains(m.String(), "tool_call") {
+					t.Fatal("missing decision attributes")
+				}
+			}
+		}
+	}
+	for _, name := range []string{"requests", "configuration.lookups", "duration", "decisions", "active", "telemetry.failures"} {
+		if !seen["authrail.sidecar."+name] {
+			t.Errorf("missing metric %s", name)
+		}
+	}
 }

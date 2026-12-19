@@ -72,9 +72,10 @@ func main() {
 	if os.Chmod(path, 0660) != nil {
 		log.Fatal("hosted socket permissions failed")
 	}
-	telemetry, err := sidecar.NewTelemetry(ctx, os.Getenv("AUTHRAIL_OTLP_ENDPOINT"))
+	telemetry, err := sidecar.NewHostedTelemetry(ctx, os.Getenv("AUTHRAIL_OTLP_ENDPOINT"), version)
 	if err != nil {
-		log.Fatal("hosted telemetry configuration invalid")
+		log.Print("Hosted telemetry unavailable, continuing without export")
+		telemetry = &sidecar.Telemetry{}
 	}
 	defer func() {
 		shutdown, cancel := context.WithTimeout(context.Background(), time.Second)

@@ -87,6 +87,21 @@ health. Durable Actions and report queues remain the record of the work.
 Optional OTLP export sends traces and metrics to your Collector independently
 of the process log.
 
+The hosted evaluator can use the same Collector endpoint as the server. It
+reports as `authrail-hosted-sidecar` by default. Set `OTEL_SERVICE_NAME` to
+override the name and use `OTEL_RESOURCE_ATTRIBUTES` for deployment labels.
+Keep credentials out of resource attributes. The Collector owns downstream
+ingest credentials.
+
+Use `authrail.sidecar.requests`, `authrail.sidecar.active` and
+`authrail.sidecar.duration` (milliseconds) to compare evaluation and cache
+routes. The hosted liveness probe is excluded. The configuration lookup
+counter distinguishes hits, misses, supplied configurations and rejections.
+`authrail.sidecar.decisions` separates phase, mode, outcome and coverage.
+A successful evaluation request can still return a denial. Check
+`authrail.sidecar.telemetry.failures` for local instrumentation failures,
+dropped spans and failed exports.
+
 ## Check health and recording
 
 Use `GET http://127.0.0.1:7078/health` to inspect loaded rules, application-key

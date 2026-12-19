@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +20,7 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -31,6 +33,9 @@ type Telemetry struct {
 	tracer        trace.Tracer
 	checks        metric.Int64Counter
 	requests      metric.Int64Counter
+	duration      metric.Float64Histogram
+	active        metric.Int64UpDownCounter
+	cache         metric.Int64Counter
 	traceProvider *sdktrace.TracerProvider
 	meterProvider *sdkmetric.MeterProvider
 	processor     *boundedSpanProcessor
@@ -40,6 +45,15 @@ type Telemetry struct {
 // NewTelemetry enables optional OTLP/HTTP export to a customer-operated Collector.
 // An empty endpoint leaves the sidecar fully functional without telemetry.
 func NewTelemetry(ctx context.Context, endpoint string) (*Telemetry, error) {
+	return newTelemetry(ctx, endpoint, "authrail-sidecar", "")
+}
+
+// NewHostedTelemetry keeps the hosted evaluator distinct from its API and worker.
+func NewHostedTelemetry(ctx context.Context, endpoint, version string) (*Telemetry, error) {
+	return newTelemetry(ctx, endpoint, "authrail-hosted-sidecar", version)
+}
+
+func newTelemetry(ctx context.Context, endpoint, name, version string) (*Telemetry, error) {
 	t := &Telemetry{}
 	if endpoint == "" {
 		return t, nil
@@ -66,9 +80,21 @@ func NewTelemetry(ctx context.Context, endpoint string) (*Telemetry, error) {
 		_ = traceExporter.Shutdown(ctx)
 		return nil, errors.New("sidecar metric exporter could not initialize")
 	}
+	if configured := os.Getenv("OTEL_SERVICE_NAME"); configured != "" {
+		name = configured
+	}
+	attrs := []attribute.KeyValue{attribute.String("service.name", name)}
+	if version != "" {
+		attrs = append(attrs, attribute.String("service.version", version))
+	}
+	res, err := resource.New(ctx, resource.WithService(), resource.WithTelemetrySDK(), resource.WithFromEnv(), resource.WithAttributes(attrs...))
+	if err != nil {
+		res = resource.NewWithAttributes("", attrs...)
+		t.failures.Add(1)
+	}
 	t.processor = newBoundedSpanProcessor(traceExporter, &t.failures)
-	t.traceProvider = sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(t.processor))
-	t.meterProvider = sdkmetric.NewMeterProvider(sdkmetric.WithReader(
+	t.traceProvider = sdktrace.NewTracerProvider(sdktrace.WithResource(res), sdktrace.WithSpanProcessor(t.processor))
+	t.meterProvider = sdkmetric.NewMeterProvider(sdkmetric.WithResource(res), sdkmetric.WithReader(
 		sdkmetric.NewPeriodicReader(&countingMetricExporter{Exporter: metricExporter,
 			failures: &t.failures}, sdkmetric.WithInterval(10*time.Second),
 			sdkmetric.WithTimeout(500*time.Millisecond))))
@@ -77,6 +103,21 @@ func NewTelemetry(ctx context.Context, endpoint string) (*Telemetry, error) {
 	t.requests, err = meter.Int64Counter("authrail.sidecar.requests")
 	if err == nil {
 		t.checks, err = meter.Int64Counter("authrail.sidecar.decisions")
+	}
+	if err == nil {
+		t.duration, err = meter.Float64Histogram("authrail.sidecar.duration", metric.WithUnit("ms"))
+	}
+	if err == nil {
+		t.active, err = meter.Int64UpDownCounter("authrail.sidecar.active")
+	}
+	if err == nil {
+		t.cache, err = meter.Int64Counter("authrail.sidecar.configuration.lookups")
+	}
+	if err == nil {
+		_, err = meter.Int64ObservableCounter("authrail.sidecar.telemetry.failures", metric.WithInt64Callback(func(_ context.Context, observer metric.Int64Observer) error {
+			observer.Observe(int64(t.Failures()))
+			return nil
+		}))
 	}
 	if err != nil {
 		_ = t.Shutdown(ctx)
@@ -101,13 +142,33 @@ func (t *Telemetry) WrapHTTP(route string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		started := time.Now()
 		ctx := r.Context()
+		operation := route
+		if route == "hosted" {
+			switch r.URL.Path {
+			case "/health/live":
+				next.ServeHTTP(w, r)
+				return
+			case "/evaluate":
+				operation = "hosted.evaluate"
+			case "/cache/bindings":
+				operation = "hosted.bindings"
+			case "/cache/invalidate":
+				operation = "hosted.invalidate"
+			default:
+				operation = "hosted.other"
+			}
+		}
 		if parent, valid := requestTraceparent(r); valid && parent != "" {
-			ctx = propagation.TraceContext{}.Extract(ctx, propagation.HeaderCarrier(r.Header))
+			ctx = propagation.TraceContext{}.Extract(ctx, propagation.MapCarrier{"traceparent": parent})
 		}
 		var span trace.Span
 		if t.tracer != nil {
-			ctx, span = t.tracer.Start(ctx, "sidecar."+route,
-				trace.WithAttributes(attribute.String("authrail.route", route)))
+			ctx, span = t.tracer.Start(ctx, "sidecar."+operation, trace.WithSpanKind(trace.SpanKindServer),
+				trace.WithAttributes(attribute.String("authrail.route", operation)))
+			inFlight := metric.WithAttributes(attribute.String("route", operation))
+			t.active.Add(ctx, 1, inFlight)
+			defer t.active.Add(ctx, -1, inFlight)
+			defer span.End()
 		}
 		wrapped := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(wrapped, r.WithContext(ctx))
@@ -119,13 +180,17 @@ func (t *Telemetry) WrapHTTP(route string, next http.Handler) http.Handler {
 			}
 		} else if wrapped.status >= 400 {
 			statusClass = "4xx"
+		} else if wrapped.status >= 300 {
+			statusClass = "3xx"
 		}
 		if t.requests != nil {
-			t.requests.Add(ctx, 1, metric.WithAttributes(
-				attribute.String("route", route), attribute.String("status_class", statusClass)))
+			labels := metric.WithAttributes(attribute.String("route", operation), attribute.String("status_class", statusClass),
+				attribute.Int("http.response.status_code", wrapped.status))
+			t.requests.Add(ctx, 1, labels)
+			t.duration.Record(ctx, float64(time.Since(started))/float64(time.Millisecond), labels)
 		}
 		if span != nil {
-			span.End()
+			span.SetAttributes(attribute.Int("http.response.status_code", wrapped.status))
 		}
 		t.logs.emit(runtimeLogEvent{Event: "request_completed", Operation: logChoice(route,
 			"evaluate", "guard_requirements", "data_requirements", "integration_operations", "approval_claim", "approval_recover", "approval_status", "observed_execution_receipt", "execution_receipt", "model_invoke", "model_stream"),
@@ -135,11 +200,11 @@ func (t *Telemetry) WrapHTTP(route string, next http.Handler) http.Handler {
 
 // RecordDecision uses enumerated output only; identifiers and payloads stay local.
 func (t *Telemetry) RecordDecision(ctx context.Context, evaluation Evaluation, phase ...string) {
+	p := ""
+	if len(phase) > 0 {
+		p = phase[0]
+	}
 	if t.logs != nil {
-		p := ""
-		if len(phase) > 0 {
-			p = phase[0]
-		}
 		t.logs.decision(evaluation, p)
 	}
 	if t.checks == nil {
@@ -157,8 +222,11 @@ func (t *Telemetry) RecordDecision(ctx context.Context, evaluation Evaluation, p
 	default:
 		coverage = "other"
 	}
-	t.checks.Add(ctx, 1, metric.WithAttributes(attribute.String("outcome", decision),
-		attribute.String("coverage", coverage)))
+	labels := []attribute.KeyValue{attribute.String("outcome", decision), attribute.String("coverage", coverage),
+		attribute.String("phase", logChoice(p, "tool_call", "tool_result")),
+		attribute.String("mode", logChoice(evaluation.Mode, "observe", "enforce"))}
+	t.checks.Add(ctx, 1, metric.WithAttributes(labels...))
+	trace.SpanFromContext(ctx).SetAttributes(labels...)
 }
 
 // Run records a fixed background operation without affecting its result.
@@ -167,6 +235,7 @@ func (t *Telemetry) Run(ctx context.Context, operation string,
 	if t.tracer == nil {
 		return fn(ctx)
 	}
+	started := time.Now()
 	ctx, span := t.tracer.Start(ctx, "sidecar."+operation)
 	err := fn(ctx)
 	status := "success"
@@ -174,8 +243,9 @@ func (t *Telemetry) Run(ctx context.Context, operation string,
 		status = "error"
 		span.SetStatus(codes.Error, "operation_failed")
 	}
-	t.requests.Add(ctx, 1, metric.WithAttributes(attribute.String("route", operation),
-		attribute.String("status_class", status)))
+	labels := metric.WithAttributes(attribute.String("route", operation), attribute.String("status_class", status))
+	t.requests.Add(ctx, 1, labels)
+	t.duration.Record(ctx, float64(time.Since(started))/float64(time.Millisecond), labels)
 	span.End()
 	return err
 }
@@ -188,11 +258,10 @@ func (t *Telemetry) Shutdown(ctx context.Context) error {
 	if t.traceProvider == nil {
 		return nil
 	}
-	err := t.traceProvider.Shutdown(ctx)
-	if metricErr := t.meterProvider.Shutdown(ctx); err == nil {
-		err = metricErr
-	}
-	return err
+	traceDone := make(chan error, 1)
+	go func() { traceDone <- t.traceProvider.Shutdown(ctx) }()
+	metricErr := t.meterProvider.Shutdown(ctx)
+	return errors.Join(<-traceDone, metricErr)
 }
 
 type statusWriter struct {
@@ -303,6 +372,8 @@ func (p *boundedSpanProcessor) run() {
 }
 
 func (p *boundedSpanProcessor) Shutdown(ctx context.Context) error {
+	// Drain more than one batch when the collector is responsive.
+	_ = p.ForceFlush(ctx)
 	p.once.Do(func() { close(p.stop) })
 	select {
 	case <-p.done:
@@ -327,4 +398,10 @@ func (p *boundedSpanProcessor) ForceFlush(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+func (t *Telemetry) recordLookup(ctx context.Context, outcome string) {
+	label := attribute.String("configuration.result", outcome)
+	t.cache.Add(ctx, 1, metric.WithAttributes(label))
+	trace.SpanFromContext(ctx).SetAttributes(label)
 }
