@@ -1,0 +1,28 @@
+name: Hosted sidecar staging
+on:
+  push:
+    branches: [staging]
+permissions:
+  contents: read
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Package Linux hosted image for Tailscale delivery
+        run: |
+          set -Eeuo pipefail
+          image="authrail-hosted-sidecar:staging-$GITHUB_SHA"
+          docker build --file Dockerfile.hosted --build-arg REVISION="$GITHUB_SHA" --build-arg VERSION=staging -t "$image" .
+          docker save "$image" | gzip > hosted.tar.gz
+          sha256sum hosted.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hosted-${{ github.sha }}
+          path: |
+            hosted.tar.gz
+            SHA256SUMS
+          compression-level: 0
+          retention-days: 14
