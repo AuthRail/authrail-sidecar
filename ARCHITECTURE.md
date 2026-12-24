@@ -58,6 +58,14 @@ business arguments digest. The latter stays fixed across a reconciled no-effect
 retry while facts and trajectory are evaluated afresh; each execution receipt
 still binds its own full call digest.
 
+## Parallel Rail evaluation
+
+The Sidecar validates Data facts and runs independent Guard and Policy checks
+in a bounded pool. Policies with fact bindings run once their facts are
+available. Result Guards run with the Action result. The evaluator combines
+outcomes and evidence in bundle order so completion order does not change
+the decision.
+
 ## Contextual fallback
 
 Policy Contextual AI uses the signed business instructions and exact reviewed text

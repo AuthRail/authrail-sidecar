@@ -3,7 +3,9 @@ package sidecar
 import (
 	"encoding/json"
 	"errors"
+	"runtime"
 	"strings"
+	"sync"
 )
 
 // Evaluation is advisory in Observe. It never authorizes execution.
@@ -244,18 +246,73 @@ func (s *Synchronizer) Evaluate(request EvaluationRequest) (Evaluation, error) {
 		response.readCall = request.Phase == "tool_call"
 		response.readResult = request.Phase == "tool_result"
 	}
-	resolved := make(map[string]resolvedFact)
-	approvalDataFacts := make(map[string]bool)
-	approvalDataRails := make(map[string]bool)
-	blockingDataMissing, unapprovedUnresolved := false, false
+	type pendingCheck struct {
+		rail       railBinding
+		facts      map[string]resolvedFact
+		contextual []ContextualSummary
+		evaluated  ruleResult
+		err        error
+	}
+	checks := make([]pendingCheck, 0, len(selected))
+	checksWithData := make([]int, 0)
+	independentChecks := make([]int, 0, len(selected))
+	dataChecks := make([]railBinding, 0, len(selected))
 	for _, rail := range selected {
 		if request.Trajectory != nil && !reviewedTrajectoryValues(request.Trajectory.Values, rail.OperationContract.AvailableFields) {
 			return Evaluation{}, errors.New("trajectory fields are outside the reviewed Operation")
 		}
-		if rail.Kind != "data" {
+		if rail.Kind == "data" {
+			dataChecks = append(dataChecks, rail)
 			continue
 		}
-		fact := resolveDataFact(rail, arguments, request.FactResolutions, s.options.Now())
+		if rail.Kind != "guard" && rail.Kind != "policy" {
+			return invalidBundle(response), nil
+		}
+		check := pendingCheck{rail: rail, facts: make(map[string]resolvedFact)}
+		if rail.Kind == "policy" {
+			policyFound = true
+		}
+		if rail.Content.Contextual.Enabled && !isFallback(rail.Content.Contextual) {
+			for _, assessment := range rail.Content.Contextual.Assessments {
+				if assessment.Phase != request.Phase && !(rail.Kind == "policy" && assessment.Phase == "tool_call") {
+					continue
+				}
+				fact, summary := s.resolveContextual(rail, assessment, request, arguments, result, current, manifest)
+				check.facts["@contextual:"+assessment.ID] = fact
+				check.contextual = append(check.contextual, summary)
+			}
+		}
+		if rail.Kind == "policy" && len(rail.Content.FactBindings) > 0 {
+			checksWithData = append(checksWithData, len(checks))
+		} else {
+			independentChecks = append(independentChecks, len(checks))
+		}
+		checks = append(checks, check)
+	}
+	evaluateCheck := func(check *pendingCheck) {
+		check.evaluated, check.err = evaluateRules(check.rail, request.Phase, arguments, result, request.Attribution, check.facts, request.Trajectory, coveredReads)
+	}
+	dataFacts := make([]resolvedFact, len(dataChecks))
+	if len(dataChecks) > 0 {
+		now := s.options.Now()
+		runIndependentChecks(len(dataChecks)+len(independentChecks), func(index int) {
+			if index < len(dataChecks) {
+				dataFacts[index] = resolveDataFact(dataChecks[index], arguments, request.FactResolutions, now)
+			} else {
+				evaluateCheck(&checks[independentChecks[index-len(dataChecks)]])
+			}
+		})
+	} else {
+		runIndependentChecks(len(independentChecks), func(index int) {
+			evaluateCheck(&checks[independentChecks[index]])
+		})
+	}
+	resolved := make(map[string]resolvedFact)
+	approvalDataFacts := make(map[string]bool)
+	approvalDataRails := make(map[string]bool)
+	blockingDataMissing, unapprovedUnresolved := false, false
+	for index, rail := range dataChecks {
+		fact := dataFacts[index]
 		resolved[rail.VersionID] = fact
 		response.Facts = append(response.Facts, fact.summary)
 		switch rail.Content.UnavailableOutcome {
@@ -280,39 +337,24 @@ func (s *Synchronizer) Evaluate(request EvaluationRequest) (Evaluation, error) {
 			}
 		}
 	}
-	for _, rail := range selected {
-		if rail.Kind == "data" {
-			continue
-		}
-		if rail.Kind != "guard" && rail.Kind != "policy" {
-			return invalidBundle(response), nil
-		}
-		if rail.Kind == "policy" {
-			policyFound = true
-		}
-		facts := make(map[string]resolvedFact)
-		if rail.Kind == "policy" {
-			for _, binding := range rail.Content.FactBindings {
-				fact, exists := resolved[binding.DataRailVersionID]
-				if exists && fact.summary.FactKey == binding.FactKey {
-					facts[binding.FactKey] = fact
-				}
+	runIndependentChecks(len(checksWithData), func(index int) {
+		check := &checks[checksWithData[index]]
+		for _, binding := range check.rail.Content.FactBindings {
+			fact, exists := resolved[binding.DataRailVersionID]
+			if exists && fact.summary.FactKey == binding.FactKey {
+				check.facts[binding.FactKey] = fact
 			}
 		}
-		if rail.Content.Contextual.Enabled && !isFallback(rail.Content.Contextual) {
-			for _, assessment := range rail.Content.Contextual.Assessments {
-				if assessment.Phase != request.Phase && !(rail.Kind == "policy" && assessment.Phase == "tool_call") {
-					continue
-				}
-				fact, summary := s.resolveContextual(rail, assessment, request, arguments, result, current, manifest)
-				facts["@contextual:"+assessment.ID] = fact
-				response.Contextual = append(response.Contextual, summary)
-			}
-		}
-		evaluated, err := evaluateRules(rail, request.Phase, arguments, result, request.Attribution, facts, request.Trajectory, coveredReads)
-		if err != nil {
+		evaluateCheck(check)
+	})
+
+	// Aggregate in bundle order so evidence and decision precedence stay stable.
+	for _, check := range checks {
+		response.Contextual = append(response.Contextual, check.contextual...)
+		if check.err != nil {
 			return invalidBundle(response), nil
 		}
+		rail, evaluated := check.rail, check.evaluated
 		if evaluated.outcome == "deny" || evaluated.outcome == "approval_required" {
 			response.contextualBypassAI = true
 		}
@@ -441,6 +483,26 @@ func invalidBundle(value Evaluation) Evaluation {
 	value.Obligations = nil
 	value.Contextual = nil
 	return value
+}
+
+// Callers prepare read-only inputs and reduce results after every worker has finished.
+func runIndependentChecks(count int, run func(int)) {
+	workers := min(runtime.GOMAXPROCS(0), count)
+	if workers <= 1 {
+		for index := 0; index < count; index++ {
+			run(index)
+		}
+		return
+	}
+	var group sync.WaitGroup
+	for worker := 0; worker < workers; worker++ {
+		group.Go(func() {
+			for index := worker; index < count; index += workers {
+				run(index)
+			}
+		})
+	}
+	group.Wait()
 }
 
 func evaluateRules(rail railBinding, phase string, args, result map[string]any,
