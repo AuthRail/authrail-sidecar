@@ -305,6 +305,12 @@ uses `dataCheckId` to select a Data check from the same Rail version and
 Action. Formats 1 and 2 use the existing signed configuration envelope.
 Retained format 1 bundles still use the original binding shape.
 
+Format 2 emits each selected Rail version once in `railVersionIds`.
+For a unified check, `matchedRuleIds` uses `<checkId>:<ruleId>`.
+Contextual requests and signed findings include `checkId` for unified
+checks, as do Guard requirements and their recorded statuses. Existing
+format 1 reports and signatures keep their original field layout.
+
 ## Hosted evaluator (current source)
 
 The separate `authrail-hosted-sidecar` command serves HTTP over a private Unix

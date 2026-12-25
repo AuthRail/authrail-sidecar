@@ -389,7 +389,7 @@ func (s *Synchronizer) Evaluate(request EvaluationRequest) (Evaluation, error) {
 				return invalidBundle(response), nil
 			}
 			if rail.Content.Contextual.Enabled && request.Phase == "tool_call" && evaluated.outcome == "indeterminate" && len(evaluated.unresolved) == 0 {
-				requirement := contextualRequirement{RailVersionID: rail.VersionID, Phase: request.Phase, Fields: rail.Content.Contextual.Fields}
+				requirement := contextualRequirement{RailVersionID: rail.VersionID, CheckID: rail.CheckID, Phase: request.Phase, Fields: rail.Content.Contextual.Fields}
 				response.contextualRequirements = append(response.contextualRequirements, requirement)
 				outcome, summary := s.resolveFallback(rail, request, arguments, result, current, manifest)
 				response.Contextual = append(response.Contextual, summary)
@@ -410,7 +410,12 @@ func (s *Synchronizer) Evaluate(request EvaluationRequest) (Evaluation, error) {
 				unapprovedUnresolved = true
 			}
 		}
-		response.MatchedRuleIDs = append(response.MatchedRuleIDs, evaluated.matched...)
+		for _, ruleID := range evaluated.matched {
+			if rail.CheckID != "" {
+				ruleID = rail.CheckID + ":" + ruleID
+			}
+			response.MatchedRuleIDs = append(response.MatchedRuleIDs, ruleID)
+		}
 		response.Unresolved = append(response.Unresolved, evaluated.unresolved...)
 		switch evaluated.outcome {
 		case "deny":

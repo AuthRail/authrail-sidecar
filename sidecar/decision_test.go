@@ -431,12 +431,14 @@ func TestUnifiedBundleEvaluatesChecksForTheSameRailAndAction(t *testing.T) {
 		AuthenticatedExecutor: true, Status: "ok", ObservedAt: syncer.options.Now().Format(time.RFC3339Nano),
 		Value: map[string]any{"status": "paid"}}}
 	allowed, err := syncer.Evaluate(request)
-	if err != nil || allowed.Outcome != "allow" || len(allowed.RailVersionIDs) != 1 {
+	if err != nil || allowed.Outcome != "allow" || len(allowed.RailVersionIDs) != 1 ||
+		!contains(allowed.MatchedRuleIDs, policy["checkId"].(string)+":paidInvoice") {
 		t.Fatalf("expected allow and one retained Rail identity: %+v %v", allowed, err)
 	}
 	request.Arguments = json.RawMessage(`{"amount":150,"invoiceId":"in_1234"}`)
 	denied, err := syncer.Evaluate(request)
-	if err != nil || denied.Outcome != "deny" {
+	if err != nil || denied.Outcome != "deny" ||
+		!contains(denied.MatchedRuleIDs, guard["checkId"].(string)+":amountLimit") {
 		t.Fatalf("expected Guard deny: %+v %v", denied, err)
 	}
 }

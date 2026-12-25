@@ -51,6 +51,7 @@ type contextualValue struct {
 	DeploymentID       string    `json:"deploymentId"`
 	BundleID           string    `json:"bundleId"`
 	RailVersionID      string    `json:"railVersionId"`
+	CheckID            string    `json:"checkId,omitempty"`
 	AssessmentID       string    `json:"assessmentId,omitempty"`
 	OperationVersionID string    `json:"operationVersionId"`
 	RequestID          string    `json:"requestId"`
@@ -66,6 +67,7 @@ type contextualValue struct {
 }
 type ContextualSummary struct {
 	RailVersionID string             `json:"railVersionId"`
+	CheckID       string             `json:"checkId,omitempty"`
 	AssessmentID  string             `json:"assessmentId,omitempty"`
 	Status        string             `json:"status"`
 	Outcome       string             `json:"outcome,omitempty"`
@@ -73,6 +75,7 @@ type ContextualSummary struct {
 }
 type contextualRequirement struct {
 	RailVersionID string                `json:"railVersionId"`
+	CheckID       string                `json:"checkId,omitempty"`
 	Assessment    *contextualAssessment `json:"assessment,omitempty"`
 	Phase         string                `json:"phase,omitempty"`
 	Fields        []field               `json:"fields,omitempty"`
@@ -93,6 +96,7 @@ type contextualRequest struct {
 	FormatVersion      int           `json:"formatVersion"`
 	BundleID           string        `json:"bundleId"`
 	RailVersionID      string        `json:"railVersionId"`
+	CheckID            string        `json:"checkId,omitempty"`
 	AssessmentID       string        `json:"assessmentId,omitempty"`
 	OperationVersionID string        `json:"operationVersionId"`
 	RequestID          string        `json:"requestId"`
@@ -134,11 +138,11 @@ func (s *Synchronizer) contextualPlan(operationID, phase string) contextualPlan 
 			continue
 		}
 		if rail.Kind == "policy" && phase == "tool_call" && isFallback(rail.Content.Contextual) && validFallbackConfiguration(rail) {
-			plan.Requirements = append(plan.Requirements, contextualRequirement{RailVersionID: rail.VersionID, Phase: phase, Fields: rail.Content.Contextual.Fields})
+			plan.Requirements = append(plan.Requirements, contextualRequirement{RailVersionID: rail.VersionID, CheckID: rail.CheckID, Phase: phase, Fields: rail.Content.Contextual.Fields})
 		}
 		for _, assessment := range rail.Content.Contextual.Assessments {
 			if assessment.Phase == phase || rail.Kind == "policy" && assessment.Phase == "tool_call" {
-				plan.Requirements = append(plan.Requirements, contextualRequirement{RailVersionID: rail.VersionID, Assessment: &assessment})
+				plan.Requirements = append(plan.Requirements, contextualRequirement{RailVersionID: rail.VersionID, CheckID: rail.CheckID, Assessment: &assessment})
 			}
 		}
 	}
@@ -286,7 +290,7 @@ func (s *Synchronizer) validContextualRequest(request contextualRequest) bool {
 	}
 	var selected *contextualAssessment
 	for _, requirement := range plan.Requirements {
-		if requirement.RailVersionID != request.RailVersionID {
+		if requirement.RailVersionID != request.RailVersionID || requirement.CheckID != request.CheckID {
 			continue
 		}
 		if request.FormatVersion == 1 && requirement.Assessment != nil && requirement.Assessment.ID == request.AssessmentID {
@@ -334,6 +338,7 @@ func (s *Synchronizer) validContextualRequest(request contextualRequest) bool {
 		DeploymentID       string `json:"deploymentId"`
 		BundleID           string `json:"bundleId"`
 		RailVersionID      string `json:"railVersionId"`
+		CheckID            string `json:"checkId,omitempty"`
 		AssessmentID       string `json:"assessmentId,omitempty"`
 		OperationVersionID string `json:"operationVersionId"`
 		RequestID          string `json:"requestId"`
@@ -344,7 +349,7 @@ func (s *Synchronizer) validContextualRequest(request contextualRequest) bool {
 		KeySHA256          string `json:"keySha256"`
 		IssuedAt           int64  `json:"issuedAt"`
 		ExpiresAt          int64  `json:"expiresAt"`
-	}{contextualRequestType(request.FormatVersion), s.options.OrganisationID, s.options.DeploymentID, request.BundleID, request.RailVersionID, request.AssessmentID,
+	}{contextualRequestType(request.FormatVersion), s.options.OrganisationID, s.options.DeploymentID, request.BundleID, request.RailVersionID, request.CheckID, request.AssessmentID,
 		request.OperationVersionID, request.RequestID, request.Phase, request.InputSHA256, request.AttributionSHA256, hex.EncodeToString(hash[:]), request.KeySHA256, proof.IssuedAt, proof.ExpiresAt})
 	signature, err := base64.RawURLEncoding.Strict().DecodeString(proof.Signature)
 	if err != nil {
@@ -361,7 +366,7 @@ func (s *Synchronizer) validContextualRequest(request contextualRequest) bool {
 
 func (s *Synchronizer) resolveContextual(rail railBinding, assessment contextualAssessment, request EvaluationRequest,
 	args, result map[string]any, current *Configuration, manifest *Manifest) (resolvedFact, ContextualSummary) {
-	summary := ContextualSummary{RailVersionID: rail.VersionID, AssessmentID: assessment.ID, Status: "unavailable"}
+	summary := ContextualSummary{RailVersionID: rail.VersionID, CheckID: rail.CheckID, AssessmentID: assessment.ID, Status: "unavailable"}
 	fact := resolvedFact{status: "unavailable"}
 	input, err := observeInputBytes(request)
 	if err != nil {
@@ -385,7 +390,7 @@ func (s *Synchronizer) resolveContextual(rail railBinding, assessment contextual
 	// Only a finding for this exact selected material and caller can supply a rule value.
 	for _, signed := range request.ContextualFindings {
 		value, err := s.decodeContextualFinding(signed, current)
-		if err != nil || value.RailVersionID != rail.VersionID || value.AssessmentID != assessment.ID {
+		if err != nil || value.RailVersionID != rail.VersionID || value.CheckID != rail.CheckID || value.AssessmentID != assessment.ID {
 			continue
 		}
 		if value.OrganisationID != s.options.OrganisationID || value.DeploymentID != s.options.DeploymentID ||
