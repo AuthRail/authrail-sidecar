@@ -129,12 +129,16 @@ func verifyConfiguration(value Configuration, organisationID, deploymentID strin
 	if err := json.Unmarshal(payload, &manifest); err != nil {
 		return nil, errors.New("bundle manifest cannot be parsed")
 	}
-	if manifest.FormatVersion != 1 || manifest.BundleID != *d.ActiveBundleID ||
+	maxBindings := 100
+	if manifest.FormatVersion == 2 {
+		maxBindings = 10_000
+	}
+	if (manifest.FormatVersion != 1 && manifest.FormatVersion != 2) || manifest.BundleID != *d.ActiveBundleID ||
 		manifest.OrganisationID != organisationID || manifest.DeploymentID != deploymentID ||
 		manifest.InventoryItemID != d.InventoryItemID ||
 		manifest.InventoryRevisionID != d.InventoryRevision ||
 		manifest.Sequence != d.Sequence || manifest.Sequence < 1 ||
-		manifest.Mode != d.Mode || len(manifest.Rails) == 0 || len(manifest.Rails) > 100 ||
+		manifest.Mode != d.Mode || len(manifest.Rails) == 0 || len(manifest.Rails) > maxBindings ||
 		manifest.IssuedAt.IsZero() || manifest.ActiveFrom.IsZero() || manifest.ExpiresAt.IsZero() ||
 		manifest.IssuedAt.After(manifest.ActiveFrom) ||
 		!manifest.ActiveFrom.Before(manifest.ExpiresAt) {
@@ -143,7 +147,79 @@ func verifyConfiguration(value Configuration, organisationID, deploymentID strin
 	if now.Before(manifest.ActiveFrom) || !now.Before(manifest.ExpiresAt) {
 		return nil, errors.New("bundle is not within its validity window")
 	}
+	if manifest.FormatVersion == 2 && !validUnifiedBindings(manifest.Rails) {
+		return nil, errors.New("bundle check identities are invalid")
+	}
 	return &manifest, nil
+}
+
+func validUnifiedBindings(rawBindings []json.RawMessage) bool {
+	type checkIdentity struct {
+		rail, version, kind string
+	}
+	type actionBinding struct {
+		rail, action, check string
+	}
+	type factBinding struct{ id, action string }
+	checks := make(map[string]checkIdentity)
+	rails := make(map[string]checkIdentity)
+	versions := make(map[string]string)
+	seen := make(map[actionBinding]bool)
+	dataFacts := make(map[factBinding]string)
+	bindings := make([]railBinding, 0, len(rawBindings))
+	for _, raw := range rawBindings {
+		var rail railBinding
+		if json.Unmarshal(raw, &rail) != nil || !uuidPattern.MatchString(rail.RailID) ||
+			!uuidPattern.MatchString(rail.VersionID) || !uuidPattern.MatchString(rail.OperationVersionID) ||
+			(rail.Kind != "guard" && rail.Kind != "policy" && rail.Kind != "data") {
+			return false
+		}
+		id := checkIdentity{rail.RailID, rail.VersionID, rail.Kind}
+		shape := id
+		if rail.CheckID != "" {
+			if !uuidPattern.MatchString(rail.CheckID) {
+				return false
+			}
+			if previous, exists := checks[rail.CheckID]; exists && previous != id {
+				return false
+			}
+			checks[rail.CheckID] = id
+			shape.kind = "unified"
+		}
+		if previous, exists := rails[rail.RailID]; exists && previous != shape {
+			return false
+		}
+		if previous, exists := versions[rail.VersionID]; exists && previous != rail.RailID {
+			return false
+		}
+		rails[rail.RailID], versions[rail.VersionID] = shape, rail.RailID
+		binding := actionBinding{rail.RailID, rail.OperationVersionID, rail.CheckID}
+		if seen[binding] {
+			return false
+		}
+		seen[binding] = true
+		if rail.Kind == "data" {
+			dataFacts[factBinding{rail.dataIdentity(), rail.OperationVersionID}] = rail.SourceContextContract.FactKey
+		}
+		bindings = append(bindings, rail)
+	}
+	for _, rail := range bindings {
+		factKeys := make(map[string]bool)
+		for _, binding := range rail.Content.FactBindings {
+			ref := binding.dataIdentity()
+			if rail.Kind != "policy" ||
+				(!uuidPattern.MatchString(binding.DataRailVersionID) && !uuidPattern.MatchString(binding.DataCheckID)) ||
+				(binding.DataCheckID != "" && binding.DataRailVersionID != "") ||
+				(rail.CheckID != "") != (binding.DataCheckID != "") ||
+				(binding.DataCheckID != "" && checks[binding.DataCheckID].version != rail.VersionID) ||
+				binding.FactKey == "" || factKeys[binding.FactKey] ||
+				dataFacts[factBinding{ref, rail.OperationVersionID}] != binding.FactKey {
+				return false
+			}
+			factKeys[binding.FactKey] = true
+		}
+	}
+	return len(checks) > 0
 }
 
 func ParsePins(value string) (map[string]struct{}, error) {

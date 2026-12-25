@@ -172,6 +172,11 @@ func decisionSynchronizer(t *testing.T, rails []map[string]any) *Synchronizer {
 
 func decisionSynchronizerMode(t *testing.T, rails []map[string]any, mode string) *Synchronizer {
 	t.Helper()
+	return decisionSynchronizerForFormat(t, rails, mode, 1)
+}
+
+func decisionSynchronizerForFormat(t *testing.T, rails []map[string]any, mode string, formatVersion int) *Synchronizer {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -183,7 +188,7 @@ func decisionSynchronizerMode(t *testing.T, rails []map[string]any, mode string)
 	fingerprint := sha256.Sum256(der)
 	now := time.Date(2026, 10, 16, 12, 0, 0, 0, time.UTC)
 	manifest := map[string]any{
-		"formatVersion": 1, "bundleId": bundleID,
+		"formatVersion": formatVersion, "bundleId": bundleID,
 		"organisationId": organisationID, "deploymentId": deploymentID,
 		"inventoryItemId": itemID, "inventoryRevisionId": revisionID,
 		"sequence": 1, "mode": mode,
@@ -391,6 +396,48 @@ func TestObserveMissingFactsAndCoverage(t *testing.T) {
 	unavailable, err := syncer.Evaluate(call(50))
 	if err != nil || unavailable.Coverage != "unavailable" || unavailable.Outcome != "indeterminate" {
 		t.Fatalf("untrusted configuration was evaluated: %+v %v", unavailable, err)
+	}
+}
+
+func TestUnifiedBundleEvaluatesChecksForTheSameRailAndAction(t *testing.T) {
+	sourceID := "00000000-0000-4000-8000-000000000030"
+	checkID := "00000000-0000-4000-8000-000000000040"
+	data := dataPlanRail(sourceID)
+	data["checkId"] = checkID
+	policy := decisionRail(data["railId"].(string), data["versionId"].(string), "policy", []map[string]any{{
+		"id": "paidInvoice", "when": map[string]any{"kind": "compare",
+			"left":       map[string]any{"root": "facts", "path": []string{"invoiceStatus"}},
+			"comparison": "eq", "right": map[string]any{"kind": "literal", "value": "paid"}},
+		"outcome": "allow", "reason": "Invoice is paid",
+	}})
+	policy["checkId"] = "00000000-0000-4000-8000-000000000041"
+	policy["content"].(map[string]any)["factBindings"] = []map[string]any{{
+		"factKey": "invoiceStatus", "dataCheckId": checkID,
+	}}
+	guard := decisionRail(data["railId"].(string), data["versionId"].(string), "guard", []map[string]any{{
+		"id": "amountLimit", "phase": "tool_call", "when": decisionCondition("gt", 100),
+		"outcome": "deny", "reason": "Amount exceeds the limit",
+	}})
+	guard["checkId"] = "00000000-0000-4000-8000-000000000042"
+	syncer := decisionSynchronizerForFormat(t, []map[string]any{data, policy, guard}, "observe", 2)
+	plan := syncer.dataPlan(decisionOperationID, "tool_call")
+	if len(plan.Requirements) != 1 || plan.Requirements[0].SourceVersionID != sourceID {
+		t.Fatalf("unexpected plan: %+v", plan)
+	}
+	request := call(50)
+	request.Arguments = json.RawMessage(`{"amount":50,"invoiceId":"in_1234"}`)
+	request.FactResolutions = []FactResolution{{SourceVersionID: sourceID,
+		ProviderAccountID: "acct_12345678", Lookup: "invoice.retrieve", LookupKey: "in_1234",
+		AuthenticatedExecutor: true, Status: "ok", ObservedAt: syncer.options.Now().Format(time.RFC3339Nano),
+		Value: map[string]any{"status": "paid"}}}
+	allowed, err := syncer.Evaluate(request)
+	if err != nil || allowed.Outcome != "allow" || len(allowed.RailVersionIDs) != 1 {
+		t.Fatalf("expected allow and one retained Rail identity: %+v %v", allowed, err)
+	}
+	request.Arguments = json.RawMessage(`{"amount":150,"invoiceId":"in_1234"}`)
+	denied, err := syncer.Evaluate(request)
+	if err != nil || denied.Outcome != "deny" {
+		t.Fatalf("expected Guard deny: %+v %v", denied, err)
 	}
 }
 

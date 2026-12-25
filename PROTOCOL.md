@@ -296,6 +296,15 @@ Central receipt retention stores the exact signed statement, signature, and
 public-key snapshot. Older receipts without that retained assertion must remain
 identifiable as older evidence; never synthesize a signature for them.
 
+## Unified Rail bundles
+
+Bundle format 2 adds a `checkId` to each unified check binding. The
+`railId` and `versionId` still identify the Rail and its published version.
+The same check can apply to several Action versions. A Policy fact binding
+uses `dataCheckId` to select a Data check from the same Rail version and
+Action. Formats 1 and 2 use the existing signed configuration envelope.
+Retained format 1 bundles still use the original binding shape.
+
 ## Hosted evaluator (current source)
 
 The separate `authrail-hosted-sidecar` command serves HTTP over a private Unix
