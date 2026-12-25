@@ -55,6 +55,10 @@ func DataRequirementsHandler(s *Synchronizer, adapterToken string) http.Handler 
 }
 
 func (s *Synchronizer) dataPlan(operationID, phase string) dataPlan {
+	return s.planDataRequirements(operationID, phase, false)
+}
+
+func (s *Synchronizer) planDataRequirements(operationID, phase string, hosted bool) dataPlan {
 	plan := dataPlan{FormatVersion: 1, OperationVersionID: operationID, Phase: phase, Coverage: "unavailable", Requirements: []dataRequirement{}}
 	s.mu.RLock()
 	current, floor := s.state.Current, s.state.Floor
@@ -88,7 +92,7 @@ func (s *Synchronizer) dataPlan(operationID, phase string) dataPlan {
 			return unavailable()
 		}
 		contract := fields["sourceContextContract"]
-		if !validDataPlanContract(contract) {
+		if !validDataPlanContract(contract, hosted) {
 			return unavailable()
 		}
 		normalized, _ := json.Marshal(rail.SourceContextContract)
@@ -121,7 +125,7 @@ var dataModelID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{1,159}$`)
 var dataPromptVersion = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{1,159}$`)
 
 // Validate the distributed descriptor without inventing a reader for a legacy or unknown shape.
-func validDataPlanContract(raw json.RawMessage) bool {
+func validDataPlanContract(raw json.RawMessage, hosted bool) bool {
 	var contract factContract
 	if json.Unmarshal(raw, &contract) != nil || contract.QueryField.Root != "arguments" || !validDataQueryPath(contract.QueryField.Path) || !dataFactKey.MatchString(contract.FactKey) || contract.Lookup == "" || contract.MaxAgeSeconds < 1 || contract.MaxAgeSeconds > 3600 || contract.TimeoutMs < 100 || contract.TimeoutMs > 10000 || contract.Failure != "unavailable" {
 		return false
@@ -136,12 +140,24 @@ func validDataPlanContract(raw json.RawMessage) bool {
 		if contract.Provider != "quickbooks" || contract.Lookup != "invoice.read" || contract.ResultField != "Balance" || !dataQuickBooksAccount.MatchString(contract.ProviderAccountID) {
 			return false
 		}
-	case 4, 5:
-		keys = []string{"formatVersion", "kind", "sourceIdentity", "accountBoundary", "lookup", "queryField", "factKey", "resultPath", "valueType", "maxAgeSeconds", "timeoutMs", "failure"}
-		if !dataSourceIdentity.MatchString(contract.SourceIdentity) || !dataAccountBoundary.MatchString(contract.AccountBoundary) || !dataSourceIdentity.MatchString(contract.Lookup) || !validDataPath(contract.ResultPath, 8) || !contains([]string{"string", "number", "boolean"}, contract.ValueType) {
+	case 2, 4, 5:
+		keys = []string{"formatVersion", "kind", "sourceIdentity", "lookup", "queryField", "factKey", "resultPath", "valueType", "maxAgeSeconds", "timeoutMs", "failure"}
+		if !dataSourceIdentity.MatchString(contract.SourceIdentity) || !dataSourceIdentity.MatchString(contract.Lookup) || !validDataPath(contract.ResultPath, 8) || !contains([]string{"string", "number", "boolean"}, contract.ValueType) {
 			return false
 		}
-		if contract.FormatVersion == 4 && !contains([]string{"customer_api", "database", "mcp", "sdk"}, contract.Kind) {
+		if contract.FormatVersion == 2 {
+			// The hosted reader retains an unavailable fact for legacy contracts
+			// without an account boundary, preserving the saved failure outcome.
+			if !hosted {
+				return false
+			}
+		} else {
+			keys = append(keys, "accountBoundary")
+			if !dataAccountBoundary.MatchString(contract.AccountBoundary) {
+				return false
+			}
+		}
+		if contract.FormatVersion != 5 && !contains([]string{"customer_api", "database", "mcp", "sdk"}, contract.Kind) {
 			return false
 		}
 		if contract.FormatVersion == 5 {

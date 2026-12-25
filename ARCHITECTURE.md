@@ -66,6 +66,12 @@ available. Result Guards run with the Action result. The evaluator combines
 outcomes and evidence in bundle order so completion order does not change
 the decision.
 
+The hosted runtime requests Data requirements over the private Sidecar
+socket. The hosted and self-hosted evaluators use the same Action- and
+phase-specific bundle selection logic. The hosted response binds the
+verified deployment, bundle sequence and configuration digest. The caller
+reads the sources and returns facts for local evaluation.
+
 ## Contextual fallback
 
 Policy Contextual AI uses the signed business instructions and exact reviewed text

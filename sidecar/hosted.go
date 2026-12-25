@@ -79,8 +79,7 @@ func (h *HostedEvaluator) pruneLocked(now time.Time) {
 		}
 	}
 }
-func (h *HostedEvaluator) configuration(request hostedRequest) (Configuration, error) {
-	binding := request.HostedBinding
+func (h *HostedEvaluator) configuration(binding HostedBinding, encoded string, trustedPins []string) (Configuration, error) {
 	now := h.now()
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -91,19 +90,19 @@ func (h *HostedEvaluator) configuration(request hostedRequest) (Configuration, e
 		h.entries[binding] = entry
 		return entry.configuration, nil
 	}
-	if request.Configuration == "" {
+	if encoded == "" {
 		return Configuration{}, errHostedMiss
 	}
-	sum := sha256.Sum256([]byte(request.Configuration))
+	sum := sha256.Sum256([]byte(encoded))
 	if hex.EncodeToString(sum[:]) != binding.ConfigurationSHA256 {
 		return Configuration{}, errors.New("configuration digest mismatch")
 	}
-	configuration, err := decodeConfiguration([]byte(request.Configuration))
+	configuration, err := decodeConfiguration([]byte(encoded))
 	if err != nil {
 		return Configuration{}, err
 	}
 	pins := make(map[string]struct{})
-	for _, pin := range request.TrustedPins {
+	for _, pin := range trustedPins {
 		pins[pin] = struct{}{}
 	}
 	manifest, err := verifyConfiguration(configuration, binding.OrganisationID, binding.DeploymentID, pins, now)
@@ -128,7 +127,7 @@ func (h *HostedEvaluator) configuration(request hostedRequest) (Configuration, e
 		delete(h.entries, oldestTenant)
 		h.bytes -= old.bytes
 	}
-	for len(h.entries) >= hostedCacheEntries || h.bytes+len(request.Configuration) > hostedCacheBytes {
+	for len(h.entries) >= hostedCacheEntries || h.bytes+len(encoded) > hostedCacheBytes {
 		var oldest HostedBinding
 		var used uint64 = ^uint64(0)
 		for key, entry := range h.entries {
@@ -146,8 +145,8 @@ func (h *HostedEvaluator) configuration(request hostedRequest) (Configuration, e
 	if manifest.ExpiresAt.Before(expires) {
 		expires = manifest.ExpiresAt
 	}
-	h.entries[binding] = hostedEntry{binding, configuration, len(request.Configuration), expires, h.clock}
-	h.bytes += len(request.Configuration)
+	h.entries[binding] = hostedEntry{binding, configuration, len(encoded), expires, h.clock}
+	h.bytes += len(encoded)
 	return configuration, nil
 }
 
@@ -159,10 +158,58 @@ func (h *HostedEvaluator) Handler() http.Handler {
 	mux.HandleFunc("GET /cache/bindings", h.bindings)
 	mux.HandleFunc("POST /cache/invalidate", h.invalidate)
 	mux.HandleFunc("POST /evaluate", h.evaluate)
+	mux.HandleFunc("POST /data-requirements", h.dataRequirements)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		mux.ServeHTTP(w, r)
 	})
+}
+
+func (h *HostedEvaluator) dataRequirements(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		HostedBinding
+		OperationVersionID string   `json:"operationVersionId"`
+		Phase              string   `json:"phase"`
+		Configuration      string   `json:"configuration,omitempty"`
+		TrustedPins        []string `json:"trustedPins"`
+	}
+	if decodeHosted(r, 4<<20, &request) != nil ||
+		!uuidPattern.MatchString(request.OrganisationID) || !uuidPattern.MatchString(request.DeploymentID) ||
+		!uuidPattern.MatchString(request.BundleID) || request.Sequence < 1 || len(request.ConfigurationSHA256) != 64 ||
+		!uuidPattern.MatchString(request.OperationVersionID) || request.Phase != "tool_call" && request.Phase != "tool_result" ||
+		len(request.TrustedPins) < 1 || len(request.TrustedPins) > 2 {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	configuration, err := h.configuration(request.HostedBinding, request.Configuration, request.TrustedPins)
+	if errors.Is(err, errHostedMiss) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"code":"CONFIGURATION_REQUIRED"}`))
+		return
+	}
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	pins := make(map[string]struct{}, len(request.TrustedPins))
+	for _, pin := range request.TrustedPins {
+		pins[pin] = struct{}{}
+	}
+	view := &Synchronizer{
+		options: Options{OrganisationID: request.OrganisationID, DeploymentID: request.DeploymentID, TrustedPins: pins, Now: h.now},
+		state:   diskState{Floor: request.Sequence, Current: &configuration},
+	}
+	plan := view.planDataRequirements(request.OperationVersionID, request.Phase, true)
+	if plan.BundleID == nil || *plan.BundleID != request.BundleID || plan.Sequence != request.Sequence || plan.Coverage == "unavailable" {
+		w.WriteHeader(http.StatusConflict)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(struct {
+		HostedBinding
+		Plan dataPlan `json:"plan"`
+	}{request.HostedBinding, plan})
 }
 func (h *HostedEvaluator) bindings(w http.ResponseWriter, r *http.Request) {
 	h.mu.Lock()
@@ -230,7 +277,7 @@ func (h *HostedEvaluator) evaluate(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(400)
 		return
 	}
-	configuration, err := h.configuration(request)
+	configuration, err := h.configuration(request.HostedBinding, request.Configuration, request.TrustedPins)
 	if h.telemetry != nil && h.telemetry.cache != nil {
 		outcome := "hit"
 		switch {

@@ -84,3 +84,42 @@ func TestHostedCacheIsolationTrustAndInvalidation(t *testing.T) {
 		t.Fatalf("expired cache entry: %d", w.Code)
 	}
 }
+
+func TestHostedDataRequirementsUseTheVerifiedLocalPlan(t *testing.T) {
+	source := "00000000-0000-4000-8000-000000000030"
+	syncer := decisionSynchronizer(t, []map[string]any{dataPlanRail(source)})
+	configuration, _ := json.Marshal(syncer.state.Current)
+	digest := sha256.Sum256(configuration)
+	hosted := NewHostedEvaluator(nil)
+	hosted.now = syncer.options.Now
+	input := map[string]any{
+		"organisationId": organisationID, "deploymentId": deploymentID, "bundleId": bundleID,
+		"sequence": 1, "configurationSha256": hex.EncodeToString(digest[:]),
+		"operationVersionId": decisionOperationID, "phase": "tool_call",
+		"trustedPins": []string{syncer.state.Current.Bundle.VerificationKey.SHA256},
+	}
+	invoke := func() *httptest.ResponseRecorder {
+		body, _ := json.Marshal(input)
+		w := httptest.NewRecorder()
+		hosted.Handler().ServeHTTP(w, httptest.NewRequest("POST", "/data-requirements", bytes.NewReader(body)))
+		return w
+	}
+	if w := invoke(); w.Code != 409 || !strings.Contains(w.Body.String(), "CONFIGURATION_REQUIRED") {
+		t.Fatalf("cache miss: %d %s", w.Code, w.Body.String())
+	}
+	input["configuration"] = string(configuration)
+	w := invoke()
+	var result struct {
+		Plan dataPlan `json:"plan"`
+	}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil ||
+		result.Plan.Coverage != "evaluated" || len(result.Plan.Requirements) != 1 ||
+		result.Plan.Requirements[0].SourceVersionID != source {
+		t.Fatalf("selected data plan: %d %s", w.Code, w.Body.String())
+	}
+	delete(input, "configuration")
+	input["trustedPins"] = []string{strings.Repeat("a", 64)}
+	if w := invoke(); w.Code != 409 {
+		t.Fatalf("cached plan bypassed current signer trust: %d", w.Code)
+	}
+}
