@@ -15,22 +15,22 @@ For a local rule check, the SDK sends the function arguments and result to the s
 
 The sidecar polls AuthRail for signed rules every five seconds by default. Between updates it uses its verified local copy. If a refresh fails, the cached rules retain their original expiry. An Enforce operation that needs an upstream acknowledgement still depends on that acknowledgement.
 
-## Install sidecar 0.4.0
+## Install sidecar 0.4.2
 
 **Docker.** Pull the Linux image and check its version. Docker selects the amd64 or arm64 build for your machine.
 
 ```sh
-docker pull authrail/authrail-sidecar:0.4.0
-docker run --rm authrail/authrail-sidecar:0.4.0 --version
+docker pull authrail/authrail-sidecar:0.4.2
+docker run --rm authrail/authrail-sidecar:0.4.2 --version
 ```
 
-The same release is available as `ghcr.io/authrail/authrail-sidecar:0.4.0`. Use the [Compose guide](docker/README.md) to start the sidecar and check readiness.
+The same release is available as `ghcr.io/authrail/authrail-sidecar:0.4.2`. Use the [Compose guide](docker/README.md) to start the sidecar and check readiness.
 
-**Native.** Download the [release archive](https://github.com/AuthRail/authrail-sidecar/releases/tag/v0.4.0) for your operating system and CPU, verify its checksum, extract it and run `./authrail-sidecar --version`.
+**Native.** Download the [release archive](https://github.com/AuthRail/authrail-sidecar/releases/tag/v0.4.2) for your operating system and CPU, verify its checksum, extract it and run `./authrail-sidecar --version`.
 
 ## Connect an application
 
-1. In **Agents → Deployments → Configure**, choose the deployment, select its published Rails and choose Observe or Enforce.
+1. In **Agents → Developer setup → Configure**, choose the deployment, select its published Rails and choose Observe or Enforce.
 2. Create the deployment token and register the application’s Ed25519 public key. Keep the private key in the application.
 3. Configure the sidecar with the API origin (normally `https://api.authrail.io`), deployment token, application public key and a persistent state directory. Give the SDK and sidecar a separate local adapter token so they can communicate privately. [Configuration settings](OPERATIONS.md#configuration-reference)
 4. Start the sidecar. It retrieves the deployment identity and signed rules from AuthRail. Once it is ready, connect the SDK over loopback. A containerised application shares its sidecar’s network namespace. [Health checks](OPERATIONS.md#check-health-and-recording)
@@ -57,3 +57,11 @@ go test ./...
 ```
 
 [Operations](OPERATIONS.md) covers key rotation, logs, readiness and reporting gaps. [Protocol](PROTOCOL.md) describes SDK requests and the separate hosted evaluator used by the AuthRail API. [Contributing](CONTRIBUTING.md) and [Releasing](RELEASING.md) cover development and packaging.
+
+## Unified Rails compatibility
+
+Sidecar 0.4.2 reads both existing Rail bundles and unified Rail bundles. Use SDK 0.2.1 for unified Guard processing and Contextual AI.
+
+## Local Git checks
+
+Install Lefthook 2.2.4 and run `lefthook install` from this repository.

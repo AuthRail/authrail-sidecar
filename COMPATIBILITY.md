@@ -2,6 +2,7 @@
 
 | SDK release | Sidecar release | Compatibility |
 | --- | --- | --- |
+| Go, Node.js and Python 0.2.1 | 0.4.2 | Existing and unified Rail bundles. Unified Guard processing and Contextual AI carry exact check identities. |
 | Go, Node.js and Python 0.2.0 | 0.4.0 or 0.4.1 | Existing signed Rail bundles, discovery, evaluation and recovery contracts. 0.4.1 keeps the public protocol from 0.4.0. |
 | Go, Node.js and Python 0.2.0 | 0.3.0 | Earlier environment-based release with deployment discovery and signed requests. |
 | Go, Node.js and Python 0.1.0 or 0.1.1 | 0.2.0 | Earlier guided setup. Check the running runtime separately when the installer uses Docker. |
@@ -20,6 +21,7 @@ formatting of a model client call.
 
 | Component | Version | Install or download |
 | --- | --- | --- |
+| Sidecar 0.4.2 | `0.4.2` | [Native archives](https://github.com/AuthRail/authrail-sidecar/releases/tag/v0.4.2) or the Linux amd64/arm64 image `authrail/authrail-sidecar:0.4.2` on Docker Hub and GHCR. |
 | Sidecar 0.4.1 | `0.4.1` | [Native archives](https://github.com/AuthRail/authrail-sidecar/releases/tag/v0.4.1) or the Linux amd64/arm64 image `authrail/authrail-sidecar:0.4.1` on Docker Hub and GHCR. |
 | Sidecar 0.3.0 | `0.3.0` | [Native archives](https://github.com/AuthRail/authrail-sidecar/releases/tag/v0.3.0) for macOS and Linux. Docker Hub and GHCR publish Linux amd64/arm64 under the same manifest digest, `sha256:6f46d42d0826e7f7db592dc32e42d5c093229e11a4c8f08b287d541fe4e072e6`. |
 | Earlier guided setup/native executable | `0.2.0` | [Native archives and checksums](https://github.com/AuthRail/authrail-sidecar/releases/tag/v0.2.0), revision `1f436c89d52f6e19c778fda561815cb7c27415ea`, macOS/Linux amd64/arm64. |

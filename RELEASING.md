@@ -12,7 +12,7 @@ run the **Release** workflow from `main`, using its `VERSION` and **publish
 unchecked**:
 
 ```sh
-gh workflow run release.yml --ref main -f version=0.2.0 -F publish=false
+gh workflow run release.yml --ref main -f version=0.4.2 -F publish=false
 ```
 
 CI retains the verified distributions for 14 days. Release requires a successful
