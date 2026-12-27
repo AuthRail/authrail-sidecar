@@ -77,6 +77,7 @@ type UnresolvedField struct {
 type railBinding struct {
 	RailID                 string       `json:"railId"`
 	VersionID              string       `json:"versionId"`
+	CheckID                string       `json:"checkId"`
 	OperationVersionID     string       `json:"operationVersionId"`
 	Kind                   string       `json:"kind"`
 	SourceContextVersionID string       `json:"sourceContextVersionId"`
@@ -98,11 +99,28 @@ type railBinding struct {
 		UnavailableOutcome string                  `json:"unavailableOutcome,omitempty"`
 		Contextual         contextualConfiguration `json:"contextual"`
 		Rules              []json.RawMessage       `json:"rules"`
-		FactBindings       []struct {
-			FactKey           string `json:"factKey"`
-			DataRailVersionID string `json:"dataRailVersionId"`
-		} `json:"factBindings"`
+		FactBindings       []railFactBinding       `json:"factBindings"`
 	} `json:"content"`
+}
+
+type railFactBinding struct {
+	FactKey           string `json:"factKey"`
+	DataRailVersionID string `json:"dataRailVersionId"`
+	DataCheckID       string `json:"dataCheckId"`
+}
+
+func (binding railFactBinding) dataIdentity() string {
+	if binding.DataCheckID != "" {
+		return "check:" + binding.DataCheckID
+	}
+	return binding.DataRailVersionID
+}
+
+func (rail railBinding) dataIdentity() string {
+	if rail.CheckID != "" {
+		return "check:" + rail.CheckID
+	}
+	return rail.VersionID
 }
 
 type availableField struct {
@@ -212,6 +230,12 @@ func (s *Synchronizer) Evaluate(request EvaluationRequest) (Evaluation, error) {
 			!uuidPattern.MatchString(rail.OperationVersionID) {
 			return invalidBundle(response), nil
 		}
+		if manifest.FormatVersion == 1 {
+			rail.CheckID = ""
+			for index := range rail.Content.FactBindings {
+				rail.Content.FactBindings[index].DataCheckID = ""
+			}
+		}
 		if contains(rail.OperationContract.RequiredCoverage, "tool_result") {
 			for _, effect := range rail.OperationContract.ExpectedEffects {
 				if effect.Kind == "read" {
@@ -226,7 +250,9 @@ func (s *Synchronizer) Evaluate(request EvaluationRequest) (Evaluation, error) {
 			continue
 		}
 		response.Coverage = "evaluated"
-		response.RailVersionIDs = append(response.RailVersionIDs, rail.VersionID)
+		if manifest.FormatVersion == 1 || !contains(response.RailVersionIDs, rail.VersionID) {
+			response.RailVersionIDs = append(response.RailVersionIDs, rail.VersionID)
+		}
 		selected = append(selected, rail)
 		if rail.OperationContract.ResourceIdentity == nil {
 			if request.Attribution.ResourceID != nil || request.Attribution.ResourceSource != "not_applicable" {
@@ -313,7 +339,7 @@ func (s *Synchronizer) Evaluate(request EvaluationRequest) (Evaluation, error) {
 	blockingDataMissing, unapprovedUnresolved := false, false
 	for index, rail := range dataChecks {
 		fact := dataFacts[index]
-		resolved[rail.VersionID] = fact
+		resolved[rail.dataIdentity()] = fact
 		response.Facts = append(response.Facts, fact.summary)
 		switch rail.Content.UnavailableOutcome {
 		case "", "block":
@@ -330,7 +356,7 @@ func (s *Synchronizer) Evaluate(request EvaluationRequest) (Evaluation, error) {
 			if rail.Content.UnavailableOutcome == "approval_required" && (fact.status == "unavailable" || fact.status == "stale") {
 				approval = true
 				approvalDataFacts[rail.SourceContextContract.FactKey] = true
-				approvalDataRails[rail.VersionID] = true
+				approvalDataRails[rail.dataIdentity()] = true
 			} else {
 				contextMissing = true
 				blockingDataMissing = true
@@ -340,7 +366,7 @@ func (s *Synchronizer) Evaluate(request EvaluationRequest) (Evaluation, error) {
 	runIndependentChecks(len(checksWithData), func(index int) {
 		check := &checks[checksWithData[index]]
 		for _, binding := range check.rail.Content.FactBindings {
-			fact, exists := resolved[binding.DataRailVersionID]
+			fact, exists := resolved[binding.dataIdentity()]
 			if exists && fact.summary.FactKey == binding.FactKey {
 				check.facts[binding.FactKey] = fact
 			}
@@ -363,7 +389,7 @@ func (s *Synchronizer) Evaluate(request EvaluationRequest) (Evaluation, error) {
 				return invalidBundle(response), nil
 			}
 			if rail.Content.Contextual.Enabled && request.Phase == "tool_call" && evaluated.outcome == "indeterminate" && len(evaluated.unresolved) == 0 {
-				requirement := contextualRequirement{RailVersionID: rail.VersionID, Phase: request.Phase, Fields: rail.Content.Contextual.Fields}
+				requirement := contextualRequirement{RailVersionID: rail.VersionID, CheckID: rail.CheckID, Phase: request.Phase, Fields: rail.Content.Contextual.Fields}
 				response.contextualRequirements = append(response.contextualRequirements, requirement)
 				outcome, summary := s.resolveFallback(rail, request, arguments, result, current, manifest)
 				response.Contextual = append(response.Contextual, summary)
@@ -374,7 +400,7 @@ func (s *Synchronizer) Evaluate(request EvaluationRequest) (Evaluation, error) {
 			eligible := false
 			if rail.Kind == "policy" && missing.Root == "facts" && len(missing.Path) == 1 {
 				for _, binding := range rail.Content.FactBindings {
-					if binding.FactKey == missing.Path[0] && approvalDataRails[binding.DataRailVersionID] {
+					if binding.FactKey == missing.Path[0] && approvalDataRails[binding.dataIdentity()] {
 						eligible = true
 						break
 					}
@@ -384,7 +410,12 @@ func (s *Synchronizer) Evaluate(request EvaluationRequest) (Evaluation, error) {
 				unapprovedUnresolved = true
 			}
 		}
-		response.MatchedRuleIDs = append(response.MatchedRuleIDs, evaluated.matched...)
+		for _, ruleID := range evaluated.matched {
+			if rail.CheckID != "" {
+				ruleID = rail.CheckID + ":" + ruleID
+			}
+			response.MatchedRuleIDs = append(response.MatchedRuleIDs, ruleID)
+		}
 		response.Unresolved = append(response.Unresolved, evaluated.unresolved...)
 		switch evaluated.outcome {
 		case "deny":

@@ -124,7 +124,7 @@ func (s *Synchronizer) serveContextualPreflight(w http.ResponseWriter, r *http.R
 }
 
 func (s *Synchronizer) resolveFallback(rail railBinding, request EvaluationRequest, args, result map[string]any, current *Configuration, manifest *Manifest) (string, ContextualSummary) {
-	summary := ContextualSummary{RailVersionID: rail.VersionID, Status: "unavailable"}
+	summary := ContextualSummary{RailVersionID: rail.VersionID, CheckID: rail.CheckID, Status: "unavailable"}
 	// Missing or untrusted interpretation never authorizes an operation.
 	outcome := "additional_context_required"
 	input, err := observeInputBytes(request)
@@ -158,7 +158,7 @@ func (s *Synchronizer) resolveFallback(rail railBinding, request EvaluationReque
 			summary.Status = "untrusted"
 			return "additional_context_required", summary
 		}
-		if value.RailVersionID != rail.VersionID {
+		if value.RailVersionID != rail.VersionID || value.CheckID != rail.CheckID {
 			continue
 		}
 		if value.Type != "authrail.contextual.finding.v2" || value.AssessmentID != "" || value.Value != nil || summary.Finding != nil ||

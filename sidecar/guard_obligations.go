@@ -51,6 +51,7 @@ type GuardEvidence struct {
 
 type GuardRequirement struct {
 	RailVersionID string `json:"railVersionId"`
+	CheckID       string `json:"checkId,omitempty"`
 	RuleID        string `json:"ruleId"`
 	GuardObligation
 }
@@ -159,7 +160,7 @@ func collectGuardRequirements(rails []railBinding, phase string) ([]GuardRequire
 					guardTargetsOverlap(item.Target, GuardTarget{Root: "arguments", Path: rail.OperationContract.ResourceIdentity.Field})) {
 					return nil, errors.New("unreviewed Guard target")
 				}
-				items = append(items, GuardRequirement{rail.VersionID, rule.ID, item})
+				items = append(items, GuardRequirement{RailVersionID: rail.VersionID, CheckID: rail.CheckID, RuleID: rule.ID, GuardObligation: item})
 				if len(items) > 64 {
 					return nil, errors.New("too many Guard requirements")
 				}

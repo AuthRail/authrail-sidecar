@@ -296,12 +296,37 @@ Central receipt retention stores the exact signed statement, signature, and
 public-key snapshot. Older receipts without that retained assertion must remain
 identifiable as older evidence; never synthesize a signature for them.
 
+## Unified Rail bundles
+
+Bundle format 2 adds a `checkId` to each unified check binding. The
+`railId` and `versionId` still identify the Rail and its published version.
+The same check can apply to several Action versions. A Policy fact binding
+uses `dataCheckId` to select a Data check from the same Rail version and
+Action. Formats 1 and 2 use the existing signed configuration envelope.
+Retained format 1 bundles still use the original binding shape.
+
+Format 2 emits each selected Rail version once in `railVersionIds`.
+For a unified check, `matchedRuleIds` uses `<checkId>:<ruleId>`.
+Contextual requests and signed findings include `checkId` for unified
+checks, as do Guard requirements and their recorded statuses. Existing
+format 1 reports and signatures keep their original field layout.
+
 ## Hosted evaluator (current source)
 
-The separate `authrail-hosted-sidecar` command serves private Unix HTTP. It is not
-an alternate public MCP listener or the released customer-side adapter. The API
-supplies trusted configuration and executor keys; agents cannot select this socket,
-signing pins or deployment identity. There is no TCP listener or provider credential.
+The separate `authrail-hosted-sidecar` command serves HTTP over a private Unix
+socket. The API supplies trusted configuration and executor keys. The SDK and
+self-hosted Sidecar use the local adapter protocol. Both evaluators select Data
+requirements from the signed bundle.
+
+Read Data requirements for an exact Action version and phase.
+`POST /data-requirements`
+
+The hosted envelope includes organisationId, deploymentId, bundleId, sequence,
+configurationSha256, operationVersionId, phase and trustedPins. On a cache miss,
+resend the exact envelope with its configuration. The response echoes the
+configuration binding and returns the plan. Each requirement pins the source
+version and reviewed contract. The runtime reads the sources and submits the
+facts as part of normal evaluation.
 
 Evaluate an exact request using the existing Go Rail engine.
 `POST /evaluate`
