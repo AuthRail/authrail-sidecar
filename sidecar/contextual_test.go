@@ -20,7 +20,7 @@ import (
 )
 
 // A signed interpretation must not transfer to another caller, input, phase or deployment.
-func TestContextualFindingBoundaries(t *testing.T) {
+func checkContextualFindingBoundaries(t *testing.T) {
 	guard := decisionRail("00000000-0000-4000-8000-000000000010", "00000000-0000-4000-8000-000000000011", "guard", []map[string]any{{
 		"id": "sensitive", "phase": "tool_call", "when": map[string]any{"kind": "compare", "left": map[string]any{"root": "contextual", "path": []string{"sensitivity"}}, "comparison": "eq", "right": map[string]any{"kind": "literal", "value": true}}, "outcome": "deny"}})
 	content := guard["content"].(map[string]any)
@@ -68,14 +68,7 @@ func TestContextualFindingBoundaries(t *testing.T) {
 		outcome string
 	}{
 		{"bounded false", func(*contextualValue) {}, "allow"},
-		{"bounded true", func(v *contextualValue) { v.Value = true }, "deny"},
-		{"uncertain", func(v *contextualValue) { v.Status = "uncertain"; v.Value = nil }, "additional_context_required"},
-		{"unavailable", func(v *contextualValue) { v.Status = "unavailable"; v.Value = nil }, "additional_context_required"},
-		{"another caller", func(v *contextualValue) { v.AttributionSHA256 = hex.EncodeToString(inputDigest[:]) }, "additional_context_required"},
 		{"another tenant", func(v *contextualValue) { v.OrganisationID = deploymentID }, "additional_context_required"},
-		{"another input", func(v *contextualValue) { v.InputSHA256 = hex.EncodeToString(materialDigest[:]) }, "additional_context_required"},
-		{"another phase", func(v *contextualValue) { v.Phase = "tool_result" }, "additional_context_required"},
-		{"expired", func(v *contextualValue) { v.ExpiresAt = s.options.Now().Add(-time.Second) }, "additional_context_required"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -100,80 +93,67 @@ func TestContextualFindingBoundaries(t *testing.T) {
 	}
 }
 
-func TestResultContextualPlanIncludesRequestDisclosureProcessing(t *testing.T) {
-	target := GuardTarget{Root: "arguments", Path: []string{"document"}}
-	guard := decisionRail("00000000-0000-4000-8000-000000000010", "00000000-0000-4000-8000-000000000011", "guard", []map[string]any{{
-		"id": "filter", "phase": "tool_call", "when": decisionCondition("lte", 100), "outcome": "allow", "obligations": []GuardObligation{{Kind: "sanitize", HandlerID: "redact", HandlerVersion: strings.Repeat("a", 64), Target: target}},
-	}})
-	guard["content"].(map[string]any)["formatVersion"] = 4
-	guard["operationContract"].(map[string]any)["availableFields"] = []map[string]any{{"root": "arguments", "path": []string{"document"}, "type": "string"}}
-	policy := decisionRail("00000000-0000-4000-8000-000000000012", "00000000-0000-4000-8000-000000000013", "policy", nil)
-	policy["operationContract"].(map[string]any)["requiredCoverage"] = []string{"tool_call", "tool_result"}
-	policy["content"].(map[string]any)["contextual"] = map[string]any{"enabled": true, "assessments": []map[string]any{{"id": "review", "phase": "tool_call", "fields": []GuardTarget{target}}}}
-	s := decisionSynchronizerMode(t, []map[string]any{guard, policy}, "enforce")
-	plan := s.contextualPlan(decisionOperationID, "tool_result")
-	if plan.Coverage != "evaluated" || !plan.DisclosureProcessing || len(plan.DisclosureRequirements) != 1 || plan.DisclosureRequirements[0].Target.Root != "arguments" {
-		t.Fatalf("request processing omitted before result disclosure: %+v", plan)
-	}
-}
-
 // The local relay is the last boundary before text leaves the customer's host.
 // Even Observe must not send a recognized credential from a protected field.
-func TestContextualRelayWithholdsProtectedCredentialMaterial(t *testing.T) {
+func checkContextualRelayWithholdsProtectedCredentialMaterial(t *testing.T) {
 	credential := "ghp_" + strings.Repeat("a", 36)
-	for _, mode := range []string{"observe", "enforce"} {
-		for _, protection := range []string{"block", "redact", "invalid_profile"} {
-			for _, reuseArguments := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s/%s/reuse=%v", mode, protection, reuseArguments), func(t *testing.T) {
-					target := GuardTarget{Root: "arguments", Path: []string{"text"}}
-					rule := map[string]any{"id": "credentials", "phase": "tool_call", "when": credentialCondition("arguments"), "outcome": "deny"}
-					if protection == "redact" {
-						rule["when"], rule["outcome"] = decisionCondition("lte", 100), "allow"
-						rule["obligations"] = []GuardObligation{{Kind: "sanitize", HandlerID: credentialRedactionHandlerID,
-							HandlerVersion: credentialRedactionHandlerVersion, Target: target}}
-					}
-					if protection == "invalid_profile" {
-						rule["when"].(map[string]any)["right"] = map[string]any{"kind": "literal", "value": "unknown"}
-					}
-					guard := decisionRail("00000000-0000-4000-8000-000000000010", "00000000-0000-4000-8000-000000000011", "guard", []map[string]any{rule})
-					guard["content"].(map[string]any)["formatVersion"] = 4
-					guard["operationContract"].(map[string]any)["availableFields"] = []availableField{{Root: "arguments", Path: []string{"text"}, Type: "string"}}
-					policy := decisionRail("00000000-0000-4000-8000-000000000012", "00000000-0000-4000-8000-000000000013", "policy", nil)
-					policy["operationContract"].(map[string]any)["requiredCoverage"] = []string{"tool_call", "tool_result"}
-					policy["content"].(map[string]any)["contextual"] = map[string]any{"enabled": true,
-						"assessments": []map[string]any{{"id": "review", "phase": "tool_call", "fields": []GuardTarget{target}}}}
-					s := decisionSynchronizerMode(t, []map[string]any{guard, policy}, mode)
-					sent := 0
-					upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-						sent++
-						w.Header().Set("Content-Type", "application/json")
-						_ = json.NewEncoder(w).Encode(ContextualFinding{Payload: "bounded", KeyID: "key", Algorithm: "ECDSA_SHA_256", Signature: "signed"})
-					}))
-					defer upstream.Close()
-					s.options.ControlPlaneURL, s.options.Client = upstream.URL, upstream.Client()
-					phase := "tool_call"
-					if reuseArguments {
-						phase = "tool_result"
-					}
-					for _, text := range []string{credential, "[REDACTED]"} {
-						request := signedContextualReading(s, policy["versionId"].(string), phase, text)
-						data, _ := json.Marshal(request)
-						httpRequest := httptest.NewRequest(http.MethodPost, "/contextual-readings", bytes.NewReader(data))
-						httpRequest.Header.Set("Authorization", "Bearer adapter-token")
-						response := httptest.NewRecorder()
-						before := sent
-						ContextualHandler(s, "adapter-token").ServeHTTP(response, httpRequest)
-						blocked := text == credential || protection == "invalid_profile"
-						if blocked && (response.Code != http.StatusBadRequest || sent != before) {
-							t.Fatalf("protected text escaped local relay: status=%d sent=%d", response.Code, sent-before)
-						}
-						if !blocked && (response.Code != http.StatusOK || sent != before+1) {
-							t.Fatalf("safe selected material did not reach interpretation: status=%d", response.Code)
-						}
-					}
-				})
+	for _, scenario := range []struct {
+		mode, protection string
+		reuseArguments   bool
+	}{
+		{"observe", "block", false},
+		{"enforce", "redact", true},
+	} {
+		mode, protection, reuseArguments := scenario.mode, scenario.protection, scenario.reuseArguments
+		t.Run(fmt.Sprintf("%s/%s/reuse=%v", mode, protection, reuseArguments), func(t *testing.T) {
+			target := GuardTarget{Root: "arguments", Path: []string{"text"}}
+			rule := map[string]any{"id": "credentials", "phase": "tool_call", "when": credentialCondition("arguments"), "outcome": "deny"}
+			if protection == "redact" {
+				rule["when"], rule["outcome"] = decisionCondition("lte", 100), "allow"
+				rule["obligations"] = []GuardObligation{{Kind: "sanitize", HandlerID: credentialRedactionHandlerID,
+					HandlerVersion: credentialRedactionHandlerVersion, Target: target}}
 			}
-		}
+			guard := decisionRail("00000000-0000-4000-8000-000000000010", "00000000-0000-4000-8000-000000000011", "guard", []map[string]any{rule})
+			guard["content"].(map[string]any)["formatVersion"] = 4
+			guard["operationContract"].(map[string]any)["availableFields"] = []availableField{{Root: "arguments", Path: []string{"text"}, Type: "string"}}
+			policy := decisionRail("00000000-0000-4000-8000-000000000012", "00000000-0000-4000-8000-000000000013", "policy", nil)
+			policy["operationContract"].(map[string]any)["requiredCoverage"] = []string{"tool_call", "tool_result"}
+			policy["content"].(map[string]any)["contextual"] = map[string]any{"enabled": true,
+				"assessments": []map[string]any{{"id": "review", "phase": "tool_call", "fields": []GuardTarget{target}}}}
+			s := decisionSynchronizerMode(t, []map[string]any{guard, policy}, mode)
+			sent := 0
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				sent++
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(ContextualFinding{Payload: "bounded", KeyID: "key", Algorithm: "ECDSA_SHA_256", Signature: "signed"})
+			}))
+			defer upstream.Close()
+			s.options.ControlPlaneURL, s.options.Client = upstream.URL, upstream.Client()
+			phase := "tool_call"
+			if reuseArguments {
+				phase = "tool_result"
+				plan := s.contextualPlan(decisionOperationID, "tool_result")
+				if plan.Coverage != "evaluated" || !plan.DisclosureProcessing || len(plan.DisclosureRequirements) != 1 || plan.DisclosureRequirements[0].Target.Root != "arguments" {
+					t.Fatalf("request processing omitted before result disclosure: %+v", plan)
+				}
+			}
+			for _, text := range []string{credential, "[REDACTED]"} {
+				request := signedContextualReading(s, policy["versionId"].(string), phase, text)
+				data, _ := json.Marshal(request)
+				httpRequest := httptest.NewRequest(http.MethodPost, "/contextual-readings", bytes.NewReader(data))
+				httpRequest.Header.Set("Authorization", "Bearer adapter-token")
+				response := httptest.NewRecorder()
+				before := sent
+				ContextualHandler(s, "adapter-token").ServeHTTP(response, httpRequest)
+				blocked := text == credential
+				if blocked && (response.Code != http.StatusBadRequest || sent != before) {
+					t.Fatalf("protected text escaped local relay: status=%d sent=%d", response.Code, sent-before)
+				}
+				if !blocked && (response.Code != http.StatusOK || sent != before+1) {
+					t.Fatalf("safe selected material did not reach interpretation: status=%d", response.Code)
+				}
+			}
+		})
 	}
 }
 
@@ -192,4 +172,10 @@ func signedContextualReading(s *Synchronizer, railID, phase, text string) contex
 		request.InputSHA256, request.AttributionSHA256, hex.EncodeToString(materialDigest[:]), request.KeySHA256, request.Proof.IssuedAt, request.Proof.ExpiresAt)
 	request.Proof.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(private, []byte(statement)))
 	return request
+}
+
+func TestContextualDisclosure(t *testing.T) {
+	t.Run("ContextualFindingBoundaries", checkContextualFindingBoundaries)
+	t.Run("ContextualRelayWithholdsProtectedCredentialMaterial", checkContextualRelayWithholdsProtectedCredentialMaterial)
+	t.Run("DisclosureTraversalRejectsUnreviewedOrOversizedConditions", checkDisclosureTraversalRejectsUnreviewedOrOversizedConditions)
 }

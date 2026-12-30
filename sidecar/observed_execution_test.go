@@ -18,7 +18,7 @@ import (
 )
 
 // A denied advisory decision must not suppress executor evidence, and retry must never run a tool.
-func TestObservedOutcomeQueueSurvivesRestartAndAuthenticatesEvidence(t *testing.T) {
+func checkObservedOutcomeQueueSurvivesRestartAndAuthenticatesEvidence(t *testing.T) {
 	seed := sha256.Sum256([]byte("synthetic-observed-execution-fixture"))
 	private := ed25519.NewKeyFromSeed(seed[:])
 	public := private.Public().(ed25519.PublicKey)
@@ -79,7 +79,7 @@ func TestObservedOutcomeQueueSurvivesRestartAndAuthenticatesEvidence(t *testing.
 	}
 }
 
-func TestObservedOutcomeRetryRotationSurvivesRestartWithoutDroppingFailedEvidence(t *testing.T) {
+func checkObservedOutcomeRetryRotationSurvivesRestartWithoutDroppingFailedEvidence(t *testing.T) {
 	syncer := decisionSynchronizer(t, nil)
 	for i := 0; i <= maxObserveRetryBatch; i++ {
 		receipt := observedExecutionReceipt{OperationVersionID: "00000000-0000-4000-8000-000000000003", ActionKey: fmt.Sprintf("intent-%d", i), AttemptID: fmt.Sprintf("00000000-0000-4000-8000-%012d", i), Event: "succeeded", InputSHA256: strings.Repeat("a", 64), ProviderIdempotencyKey: "effect-key", KeySHA256: strings.Repeat("b", 64), Proof: IdentityProof{IssuedAt: 1, ExpiresAt: 31, Signature: base64.RawURLEncoding.EncodeToString(make([]byte, ed25519.SignatureSize))}}
@@ -160,4 +160,9 @@ func TestObservedOutcomeRetryRotationSurvivesRestartWithoutDroppingFailedEvidenc
 		t.Fatal("resuming one receipt changed another receipt's retry budget")
 	}
 
+}
+
+func TestObservedExecutionRecovery(t *testing.T) {
+	t.Run("ObservedOutcomeQueueSurvivesRestartAndAuthenticatesEvidence", checkObservedOutcomeQueueSurvivesRestartAndAuthenticatesEvidence)
+	t.Run("ObservedOutcomeRetryRotationSurvivesRestartWithoutDroppingFailedEvidence", checkObservedOutcomeRetryRotationSurvivesRestartWithoutDroppingFailedEvidence)
 }

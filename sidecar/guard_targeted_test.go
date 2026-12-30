@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-func TestTargetedRedactionV2Conformance(t *testing.T) {
+func checkTargetedRedactionV2Conformance(t *testing.T) {
 	raw, err := os.ReadFile("testdata/targeted-redaction-v2.json")
 	if err != nil {
 		t.Fatal(err)
@@ -26,7 +26,7 @@ func TestTargetedRedactionV2Conformance(t *testing.T) {
 	}
 }
 
-func TestOneGuardVersionOnlyEvaluatesTheRequestedAction(t *testing.T) {
+func checkOneGuardVersionOnlyEvaluatesTheRequestedAction(t *testing.T) {
 	first := decisionRail("00000000-0000-4000-8000-000000000010", "00000000-0000-4000-8000-000000000011", "guard", []map[string]any{{"id": "first", "phase": "tool_call", "when": decisionCondition("lte", 100), "outcome": "allow"}})
 	second := decisionRail("00000000-0000-4000-8000-000000000010", "00000000-0000-4000-8000-000000000011", "guard", []map[string]any{{"id": "second", "phase": "tool_call", "when": decisionCondition("lte", 100), "outcome": "deny"}})
 	secondOperation := "00000000-0000-4000-8000-000000000099"
@@ -45,7 +45,7 @@ func TestOneGuardVersionOnlyEvaluatesTheRequestedAction(t *testing.T) {
 	}
 }
 
-func TestTargetedRedactionV3Conformance(t *testing.T) {
+func checkTargetedRedactionV3Conformance(t *testing.T) {
 	raw, err := os.ReadFile("testdata/expanded-redaction-v3.json")
 	if err != nil {
 		t.Fatal(err)
@@ -67,4 +67,9 @@ func TestTargetedRedactionV3Conformance(t *testing.T) {
 			t.Fatalf("mask %d: got %q want %q", item.Mask, actual, item.Expected)
 		}
 	}
+}
+
+func TestTargetedRedactionCompatibility(t *testing.T) {
+	t.Run("TargetedRedactionV2Conformance", checkTargetedRedactionV2Conformance)
+	t.Run("TargetedRedactionV3Conformance", checkTargetedRedactionV3Conformance)
 }

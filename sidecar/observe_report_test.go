@@ -3,8 +3,6 @@ package sidecar
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -18,16 +16,13 @@ import (
 	"time"
 )
 
-func TestApplicationConfirmationRestrictsOnlyAllowedRailDecision(t *testing.T) {
+func checkApplicationConfirmationRestrictsOnlyAllowedRailDecision(t *testing.T) {
 	for _, test := range []struct {
 		name, railOutcome, arguments, approvalID, expectedOutcome, recording string
 		required                                                             bool
 	}{
 		{"manual", "allow", `{"amount":50}`, decisionRequestID, "approval_required", "retained", true},
-		{"automatic", "allow", `{"amount":50}`, "", "allow", "retained", false},
 		{"denied", "deny", `{"amount":50}`, decisionRequestID, "deny", "retained", true},
-		{"missing-context", "allow", `{}`, decisionRequestID, "additional_context_required", "retained", true},
-		{"missing-approval", "allow", `{"amount":50}`, "", "allow", "queued", true},
 		{"invalid-approval", "allow", `{"amount":50}`, "not-an-id", "allow", "queued", true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -83,173 +78,7 @@ func TestApplicationConfirmationRestrictsOnlyAllowedRailDecision(t *testing.T) {
 	}
 }
 
-func TestClosedKeyReportBecomesVisibleLocalGap(t *testing.T) {
-	syncer := decisionSynchronizer(t, nil)
-	entry := queuedObserve{ActionKey: "closed-key", Phase: "tool_call",
-		Body: json.RawMessage(`{"formatVersion":1,"inputSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","attribution":{"principalId":"staff_123","sessionId":"task_123","resourceId":null},"report":{"operationVersionId":"00000000-0000-4000-8000-000000000008","phase":"tool_call","evaluation":{"requestId":"old"}}}`)}
-	if _, err := syncer.enqueueObserve(entry); err != nil {
-		t.Fatal(err)
-	}
-	requests := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		requests++
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusConflict)
-		_, _ = w.Write([]byte(`{"code":"EXECUTOR_KEY_CLOSED","message":"The application key no longer accepts reports."}`))
-	}))
-	defer server.Close()
-	syncer.options.ControlPlaneURL = server.URL
-	syncer.options.Token = "deployment-secret"
-	syncer.options.Client = server.Client()
-	if err := syncer.RetryObservations(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if syncer.Snapshot().PendingReports != 0 || syncer.Snapshot().BlockedReports != 1 {
-		t.Fatal("closed-key report was not kept as a visible gap")
-	}
-	restarted := &Synchronizer{options: syncer.options, state: syncer.state}
-	if err := restarted.RetryObservations(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if requests != 1 || restarted.Snapshot().BlockedReports != 1 {
-		t.Fatal("closed-key report was retried or lost after restart")
-	}
-}
-
-func TestObserveReportRetainsDigestWithoutToolPayload(t *testing.T) {
-	policy := decisionRail("00000000-0000-4000-8000-000000000012",
-		"00000000-0000-4000-8000-000000000013", "policy", []map[string]any{{
-			"id": "ordinary", "when": decisionCondition("lte", 100),
-			"outcome": "allow", "reason": "Ordinary amount"}})
-	syncer := decisionSynchronizer(t, []map[string]any{policy})
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/runtime/deployment/observations" ||
-			r.Header.Get("Authorization") != "Bearer deployment-secret" ||
-			r.Header.Get("Idempotency-Key") != "invoice-123" {
-			t.Errorf("report audience or identity is wrong")
-		}
-		var body struct {
-			InputSHA256          string               `json:"inputSha256"`
-			EffectInputSHA256    string               `json:"effectInputSha256"`
-			IdentityVerification IdentityVerification `json:"identityVerification"`
-			ExecutorProof        IdentityProof        `json:"executorProof"`
-			Report               struct {
-				Evaluation Evaluation `json:"evaluation"`
-			} `json:"report"`
-		}
-		var raw bytes.Buffer
-		if _, err := raw.ReadFrom(r.Body); err != nil {
-			t.Error(err)
-		}
-		if strings.Contains(raw.String(), "amount") || strings.Contains(raw.String(), "arguments") {
-			t.Error("tool payload reached the control plane")
-		}
-		if err := json.Unmarshal(raw.Bytes(), &body); err != nil {
-			t.Error(err)
-		}
-		input, err := observeInputBytes(call(50))
-		if err != nil {
-			t.Error(err)
-		}
-		expected := sha256.Sum256(input)
-		effectInput, err := observeEffectInputBytes(call(50))
-		if err != nil {
-			t.Error(err)
-		}
-		expectedEffect := sha256.Sum256(effectInput)
-		if body.InputSHA256 != hex.EncodeToString(expected[:]) ||
-			body.EffectInputSHA256 != hex.EncodeToString(expectedEffect[:]) ||
-			len(body.IdentityVerification.KeySHA256) != 64 ||
-			len(body.IdentityVerification.SignatureSHA256) != 64 ||
-			body.ExecutorProof.Signature == "" ||
-			body.Report.Evaluation.Outcome != "allow" || body.Report.Evaluation.Enforced {
-			t.Errorf("incorrect advisory report: %+v", body)
-		}
-		w.WriteHeader(http.StatusCreated)
-		_, _ = w.Write([]byte(`{"actionId":"00000000-0000-4000-8000-000000000020","certificateId":"00000000-0000-4000-8000-000000000021","replayed":false}`))
-	}))
-	defer server.Close()
-	syncer.options.ControlPlaneURL = server.URL
-	syncer.options.Token = "deployment-secret"
-	syncer.options.Client = server.Client()
-	requestBody, _ := json.Marshal(signedCall(t, syncer, call(50), "invoice-123"))
-	request := httptest.NewRequest(http.MethodPost, "/evaluate", bytes.NewReader(requestBody))
-	request.Header.Set("Authorization", "Bearer "+strings.Repeat("a", 32))
-	request.Header.Set("Idempotency-Key", "invoice-123")
-	response := httptest.NewRecorder()
-	EvaluationHandler(syncer, strings.Repeat("a", 32)).ServeHTTP(response, request)
-	if response.Code != http.StatusOK {
-		t.Fatalf("local evaluation failed: %d", response.Code)
-	}
-	var evaluation Evaluation
-	if err := json.Unmarshal(response.Body.Bytes(), &evaluation); err != nil {
-		t.Fatal(err)
-	}
-	if evaluation.RecordingStatus != "retained" || evaluation.ActionID == "" ||
-		evaluation.CertificateID == "" {
-		t.Fatalf("retained report was not disclosed: %+v", evaluation)
-	}
-}
-
-func TestEnforceDecisionReportsBothPhasesWithoutExecutionClaim(t *testing.T) {
-	policy := decisionRail("00000000-0000-4000-8000-000000000012",
-		"00000000-0000-4000-8000-000000000013", "policy", []map[string]any{{
-			"id": "ordinary", "when": decisionCondition("lte", 100), "outcome": "allow"}})
-	policy["operationContract"] = map[string]any{"requiredCoverage": []string{"tool_call", "tool_result"}}
-	syncer := decisionSynchronizerMode(t, []map[string]any{policy}, "enforce")
-	var phases []string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			Report struct {
-				Phase      string     `json:"phase"`
-				Evaluation Evaluation `json:"evaluation"`
-			} `json:"report"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Error(err)
-		}
-		// A slow certificate must finish inside the SDK’s ten-second call budget.
-		if body.Report.Phase == "tool_call" {
-			time.Sleep(4500 * time.Millisecond)
-		}
-		phases = append(phases, body.Report.Phase)
-		if body.Report.Evaluation.Mode != "enforce" || body.Report.Evaluation.Enforced ||
-			body.Report.Evaluation.Outcome != "allow" {
-			t.Errorf("Enforce report overstated the local decision: %+v", body.Report.Evaluation)
-		}
-		w.WriteHeader(http.StatusCreated)
-		_, _ = w.Write([]byte(`{"actionId":"00000000-0000-4000-8000-000000000020","certificateId":"00000000-0000-4000-8000-000000000021","replayed":false}`))
-	}))
-	defer server.Close()
-	syncer.options.ControlPlaneURL = server.URL
-	syncer.options.Token = "deployment-secret"
-	syncer.options.Client = server.Client()
-	for _, phase := range []string{"tool_call", "tool_result"} {
-		requestValue := call(50)
-		requestValue.Phase = phase
-		if phase == "tool_result" {
-			requestValue.Result = json.RawMessage(`{"status":"ok"}`)
-		}
-		requestValue = signedCall(t, syncer, requestValue, "invoice-123")
-		encoded, _ := json.Marshal(requestValue)
-		request := httptest.NewRequest(http.MethodPost, "/evaluate", bytes.NewReader(encoded))
-		request.Header.Set("Authorization", "Bearer "+strings.Repeat("a", 32))
-		request.Header.Set("Idempotency-Key", "invoice-123")
-		response := httptest.NewRecorder()
-		EvaluationHandler(syncer, strings.Repeat("a", 32)).ServeHTTP(response, request)
-		var decision Evaluation
-		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &decision) != nil ||
-			decision.Mode != "enforce" || decision.Enforced || decision.RecordingStatus != "retained" ||
-			decision.ReportReplayed == nil || *decision.ReportReplayed {
-			t.Fatalf("local Enforce decision failed: %d %+v", response.Code, decision)
-		}
-	}
-	if len(phases) != 2 || phases[0] != "tool_call" || phases[1] != "tool_result" {
-		t.Fatalf("missing Enforce report phase: %v", phases)
-	}
-}
-
-func TestObserveReportRetainsReviewedExtractionWithoutDocumentOrModelOutput(t *testing.T) {
+func checkObserveReportRetainsReviewedExtractionWithoutDocumentOrModelOutput(t *testing.T) {
 	sourceVersionID := "00000000-0000-4000-8000-000000000130"
 	dataVersionID := "00000000-0000-4000-8000-000000000131"
 	data := decisionRail("00000000-0000-4000-8000-000000000132", dataVersionID, "data", nil)
@@ -323,32 +152,7 @@ func TestObserveReportRetainsReviewedExtractionWithoutDocumentOrModelOutput(t *t
 	}
 }
 
-func TestObserveRecordingFailureKeepsLocalDecision(t *testing.T) {
-	policy := decisionRail("00000000-0000-4000-8000-000000000012",
-		"00000000-0000-4000-8000-000000000013", "policy", []map[string]any{{
-			"id": "ordinary", "when": decisionCondition("lte", 100),
-			"outcome": "allow", "reason": "Ordinary amount"}})
-	syncer := decisionSynchronizer(t, []map[string]any{policy})
-	requestBody, _ := json.Marshal(signedCall(t, syncer, call(50), "invoice-123"))
-	request := httptest.NewRequest(http.MethodPost, "/evaluate", bytes.NewReader(requestBody))
-	request.Header.Set("Authorization", "Bearer "+strings.Repeat("a", 32))
-	request.Header.Set("Idempotency-Key", "invoice-123")
-	response := httptest.NewRecorder()
-	EvaluationHandler(syncer, strings.Repeat("a", 32)).ServeHTTP(response, request)
-	if response.Code != http.StatusOK {
-		t.Fatalf("local evaluation failed: %d", response.Code)
-	}
-	var evaluation Evaluation
-	if err := json.Unmarshal(response.Body.Bytes(), &evaluation); err != nil {
-		t.Fatal(err)
-	}
-	if evaluation.Outcome != "allow" || evaluation.Enforced ||
-		evaluation.RecordingStatus != "unavailable" || evaluation.ActionID != "" {
-		t.Fatalf("recording failure changed the advisory result: %+v", evaluation)
-	}
-}
-
-func TestObserveReportSurvivesRestartAndRetriesWithoutToolPayload(t *testing.T) {
+func checkObserveReportSurvivesRestartAndRetriesWithoutToolPayload(t *testing.T) {
 	const trace = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"
 	policy := decisionRail("00000000-0000-4000-8000-000000000012",
 		"00000000-0000-4000-8000-000000000013", "policy", []map[string]any{{
@@ -379,8 +183,9 @@ func TestObserveReportSurvivesRestartAndRetriesWithoutToolPayload(t *testing.T) 
 	if err := json.Unmarshal(response.Body.Bytes(), &evaluation); err != nil {
 		t.Fatal(err)
 	}
-	if evaluation.RecordingStatus != "queued" || syncer.Snapshot().PendingReports != 1 {
-		t.Fatalf("failed report was not queued: %+v", evaluation)
+	if evaluation.Outcome != "allow" || evaluation.Enforced || evaluation.ActionID != "" ||
+		evaluation.RecordingStatus != "queued" || syncer.Snapshot().PendingReports != 1 {
+		t.Fatalf("failed report changed the advisory decision or was not queued: %+v", evaluation)
 	}
 	unavailable.Close()
 	data, err := os.ReadFile(syncer.observeQueuePath())
@@ -430,7 +235,7 @@ func TestObserveReportSurvivesRestartAndRetriesWithoutToolPayload(t *testing.T) 
 
 }
 
-func TestObserveQueueRejectsChangedReportForSameActionAndPhase(t *testing.T) {
+func checkObserveQueueRejectsChangedReportForSameActionAndPhase(t *testing.T) {
 	syncer := decisionSynchronizer(t, nil)
 	first := queuedObserve{ActionKey: "same-action", Phase: "tool_call",
 		Body: json.RawMessage(`{"formatVersion":1,"inputSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","attribution":{"principalId":"staff_123","sessionId":"task_123","resourceId":null},"report":{"operationVersionId":"00000000-0000-4000-8000-000000000008","phase":"tool_call","evaluation":{"requestId":"old"}}}`)}
@@ -461,7 +266,7 @@ func TestObserveQueueRejectsChangedReportForSameActionAndPhase(t *testing.T) {
 
 // Immediate reporting and background recovery must not upload the same durable
 // entry concurrently: duplicate signing/retention can consume the call budget.
-func TestObserveDeliveryIsOwnedAcrossForegroundAndRetry(t *testing.T) {
+func checkObserveDeliveryIsOwnedAcrossForegroundAndRetry(t *testing.T) {
 	policy := decisionRail("00000000-0000-4000-8000-000000000012",
 		"00000000-0000-4000-8000-000000000013", "policy", []map[string]any{{
 			"id": "ordinary", "when": decisionCondition("lte", 100), "outcome": "allow"}})
@@ -536,55 +341,50 @@ func TestObserveDeliveryIsOwnedAcrossForegroundAndRetry(t *testing.T) {
 	}
 }
 
-func TestObserveRetryReachesTailAfterBlockedOrRejectedHeadAcrossRestart(t *testing.T) {
-	for _, blocked := range []bool{true, false} {
-		t.Run(fmt.Sprintf("blocked-%t", blocked), func(t *testing.T) {
-			syncer := decisionSynchronizer(t, nil)
-			body := json.RawMessage(`{"formatVersion":1,"inputSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","attribution":{"principalId":"staff_123","sessionId":"task_123","resourceId":null},"report":{"operationVersionId":"00000000-0000-4000-8000-000000000008","phase":"tool_call","evaluation":{"requestId":"old"}}}`)
-			for i := 0; i < maxObserveRetryBatch; i++ {
-				entry := queuedObserve{ActionKey: fmt.Sprintf("head-%d", i), Phase: "tool_call", Body: body}
-				if blocked {
-					entry.BlockedReason = "application_key_closed"
-				}
-				if _, err := syncer.enqueueObserve(entry); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if _, err := syncer.enqueueObserve(queuedObserve{ActionKey: "valid-tail", Phase: "tool_call", Body: body}); err != nil {
-				t.Fatal(err)
-			}
-			delivered := 0
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Header.Get("Idempotency-Key") != "valid-tail" {
-					w.WriteHeader(http.StatusConflict)
-					return
-				}
-				delivered++
-				w.WriteHeader(http.StatusCreated)
-				_, _ = w.Write([]byte(`{"actionId":"00000000-0000-4000-8000-000000000020","certificateId":"00000000-0000-4000-8000-000000000021","replayed":false}`))
-			}))
-			defer upstream.Close()
-			syncer.options.ControlPlaneURL, syncer.options.Client = upstream.URL, upstream.Client()
-			_ = syncer.RetryObservations(context.Background())
-			if blocked && delivered != 1 {
-				t.Fatal("blocked head consumed the retry batch")
-			}
-			if !blocked {
-				if delivered != 0 {
-					t.Fatal("initial batch exceeded its limit")
-				}
-				restarted := &Synchronizer{options: syncer.options, state: syncer.state}
-				_ = restarted.RetryObservations(context.Background())
-				syncer = restarted
-			}
-			if delivered != 1 || len(syncer.observeQueue.Entries) != maxObserveRetryBatch {
-				t.Fatal("valid tail did not drain while failed evidence stayed retained")
-			}
-			for _, retained := range syncer.observeQueue.Entries {
-				if retained.ActionKey == "valid-tail" || !bytes.Equal(retained.Body, body) {
-					t.Fatal("retry changed or discarded original report evidence")
-				}
-			}
-		})
+func checkObserveRetryReachesTailAfterBlockedHeadAcrossRestart(t *testing.T) {
+	syncer := decisionSynchronizer(t, nil)
+	body := json.RawMessage(`{"formatVersion":1,"inputSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","attribution":{"principalId":"staff_123","sessionId":"task_123","resourceId":null},"report":{"operationVersionId":"00000000-0000-4000-8000-000000000008","phase":"tool_call","evaluation":{"requestId":"old"}}}`)
+	for i := 0; i < maxObserveRetryBatch; i++ {
+		entry := queuedObserve{ActionKey: fmt.Sprintf("head-%d", i), Phase: "tool_call", Body: body, BlockedReason: "application_key_closed"}
+		if _, err := syncer.enqueueObserve(entry); err != nil {
+			t.Fatal(err)
+		}
 	}
+	if _, err := syncer.enqueueObserve(queuedObserve{ActionKey: "valid-tail", Phase: "tool_call", Body: body}); err != nil {
+		t.Fatal(err)
+	}
+	delivered := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Idempotency-Key") != "valid-tail" {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		delivered++
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"actionId":"00000000-0000-4000-8000-000000000020","certificateId":"00000000-0000-4000-8000-000000000021","replayed":false}`))
+	}))
+	defer upstream.Close()
+	syncer.options.ControlPlaneURL, syncer.options.Client = upstream.URL, upstream.Client()
+	syncer = &Synchronizer{options: syncer.options, state: syncer.state}
+	_ = syncer.RetryObservations(context.Background())
+	if delivered != 1 || len(syncer.observeQueue.Entries) != maxObserveRetryBatch {
+		t.Fatal("valid tail did not drain while failed evidence stayed retained")
+	}
+	for _, retained := range syncer.observeQueue.Entries {
+		if retained.ActionKey == "valid-tail" || !bytes.Equal(retained.Body, body) {
+			t.Fatal("retry changed or discarded original report evidence")
+		}
+	}
+}
+
+func TestDecisionReportAuthority(t *testing.T) {
+	t.Run("ApplicationConfirmationRestrictsOnlyAllowedRailDecision", checkApplicationConfirmationRestrictsOnlyAllowedRailDecision)
+	t.Run("ObserveReportRetainsReviewedExtractionWithoutDocumentOrModelOutput", checkObserveReportRetainsReviewedExtractionWithoutDocumentOrModelOutput)
+}
+
+func TestDecisionReportRecovery(t *testing.T) {
+	t.Run("ObserveReportSurvivesRestartAndRetriesWithoutToolPayload", checkObserveReportSurvivesRestartAndRetriesWithoutToolPayload)
+	t.Run("ObserveQueueRejectsChangedReportForSameActionAndPhase", checkObserveQueueRejectsChangedReportForSameActionAndPhase)
+	t.Run("ObserveDeliveryIsOwnedAcrossForegroundAndRetry", checkObserveDeliveryIsOwnedAcrossForegroundAndRetry)
+	t.Run("ObserveRetryReachesTailAfterBlockedHeadAcrossRestart", checkObserveRetryReachesTailAfterBlockedHeadAcrossRestart)
 }

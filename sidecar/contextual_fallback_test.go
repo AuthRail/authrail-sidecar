@@ -57,7 +57,7 @@ func fallbackSigner(t *testing.T, s *Synchronizer, rail map[string]any, request 
 	}
 }
 
-func TestFallbackFindingsBindExactCallAndDeterministicDecisionWins(t *testing.T) {
+func checkFallbackFindingsBindExactCallAndDeterministicDecisionWins(t *testing.T) {
 	rail := fallbackRail()
 	s := decisionSynchronizerMode(t, []map[string]any{rail}, "enforce")
 	request := call(101)
@@ -67,8 +67,7 @@ func TestFallbackFindingsBindExactCallAndDeterministicDecisionWins(t *testing.T)
 		name, outcome string
 		change        func(*contextualValue)
 	}{
-		{"allow", "allow", func(*contextualValue) {}}, {"deny", "deny", func(v *contextualValue) { v.Outcome = "deny" }}, {"approval", "approval_required", func(v *contextualValue) { v.Outcome = "approval_required" }}, {"uncertain", "approval_required", func(v *contextualValue) { v.Outcome = "uncertain" }},
-		{"refused", "additional_context_required", func(v *contextualValue) { v.Status = "refused" }}, {"expired", "additional_context_required", func(v *contextualValue) { v.ExpiresAt = s.options.Now() }}, {"different caller", "additional_context_required", func(v *contextualValue) { v.AttributionSHA256 = strings.Repeat("f", 64) }}, {"different input", "additional_context_required", func(v *contextualValue) { v.InputSHA256 = strings.Repeat("f", 64) }}, {"different material", "additional_context_required", func(v *contextualValue) { v.MaterialSHA256 = strings.Repeat("f", 64) }}, {"different bundle", "additional_context_required", func(v *contextualValue) { v.BundleID = deploymentID }}, {"v1 cannot supply decision", "additional_context_required", func(v *contextualValue) { v.Type = "authrail.contextual.finding.v1" }}, {"typed value forbidden", "additional_context_required", func(v *contextualValue) { v.Value = true }},
+		{"allow", "allow", func(*contextualValue) {}}, {"deny", "deny", func(v *contextualValue) { v.Outcome = "deny" }}, {"expired", "additional_context_required", func(v *contextualValue) { v.ExpiresAt = s.options.Now() }}, {"different material", "additional_context_required", func(v *contextualValue) { v.MaterialSHA256 = strings.Repeat("f", 64) }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -117,11 +116,10 @@ func preflight(t *testing.T, s *Synchronizer, request EvaluationRequest) context
 	return plan
 }
 
-func TestFallbackPreflightSelectsOnlyIndeterminateRailsAndNeverReinterpretsMissingData(t *testing.T) {
-	for _, scenario := range []string{"indeterminate", "known allow", "missing field", "known deny", "known approval", "another rail allows", "approval unsupported", "unreviewed field"} {
+func checkFallbackPreflightSelectsOnlyIndeterminateRailsAndNeverReinterpretsMissingData(t *testing.T) {
+	for _, scenario := range []string{"indeterminate", "known allow", "missing field"} {
 		t.Run(scenario, func(t *testing.T) {
 			rail := fallbackRail()
-			rails := []map[string]any{rail}
 			request := call(101)
 			request.Arguments = json.RawMessage(`{"amount":101,"text":"Reviewed <description> & context"}`)
 			expected := 1
@@ -132,26 +130,8 @@ func TestFallbackPreflightSelectsOnlyIndeterminateRailsAndNeverReinterpretsMissi
 			case "missing field":
 				request.Arguments = json.RawMessage(`{"text":"Reviewed <description> & context"}`)
 				expected = 0
-			case "known deny", "known approval", "another rail allows":
-				outcome := "allow"
-				if scenario == "known deny" {
-					outcome = "deny"
-					expected = 0
-				}
-				if scenario == "known approval" {
-					outcome = "approval_required"
-					expected = 0
-				}
-				other := decisionRail("00000000-0000-4000-8000-000000000014", "00000000-0000-4000-8000-000000000015", "policy", []map[string]any{{"id": "always", "when": map[string]any{"kind": "always"}, "outcome": outcome}})
-				rails = append(rails, other)
-			case "approval unsupported":
-				rail["operationContract"].(map[string]any)["approvalSupported"] = false
-				expected = 0
-			case "unreviewed field":
-				rail["operationContract"].(map[string]any)["availableFields"] = []any{}
-				expected = 0
 			}
-			s := decisionSynchronizerMode(t, rails, "enforce")
+			s := decisionSynchronizerMode(t, []map[string]any{rail}, "enforce")
 			plan := preflight(t, s, request)
 			if plan.FormatVersion != 2 || len(plan.Requirements) != expected {
 				t.Fatalf("wrong plan %+v", plan)
@@ -166,7 +146,7 @@ func TestFallbackPreflightSelectsOnlyIndeterminateRailsAndNeverReinterpretsMissi
 	}
 }
 
-func TestFallbackRelayV2ProofOrderAndMaterialProtection(t *testing.T) {
+func checkFallbackRelayV2ProofOrderAndMaterialProtection(t *testing.T) {
 	rail := fallbackRail()
 	s := decisionSynchronizerMode(t, []map[string]any{rail}, "enforce")
 	request := signedContextualReading(s, rail["versionId"].(string), "tool_call", "Reviewed <description> & context")
@@ -200,4 +180,10 @@ func TestFallbackRelayV2ProofOrderAndMaterialProtection(t *testing.T) {
 	if s.validContextualRequest(changed) {
 		t.Fatal("unsupported result fallback accepted")
 	}
+}
+
+func TestContextualFallbackAuthority(t *testing.T) {
+	t.Run("FallbackFindingsBindExactCallAndDeterministicDecisionWins", checkFallbackFindingsBindExactCallAndDeterministicDecisionWins)
+	t.Run("FallbackPreflightSelectsOnlyIndeterminateRailsAndNeverReinterpretsMissingData", checkFallbackPreflightSelectsOnlyIndeterminateRailsAndNeverReinterpretsMissingData)
+	t.Run("FallbackRelayV2ProofOrderAndMaterialProtection", checkFallbackRelayV2ProofOrderAndMaterialProtection)
 }

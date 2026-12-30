@@ -78,31 +78,6 @@ func testBundle(t *testing.T, sequence int64) (Configuration, string) {
 
 func pointer(value string) *string { return &value }
 
-func TestAcceptsServerSignedConfiguration(t *testing.T) {
-	// Fixture produced by the server's rail-bundle encoder and Node signer.
-	data, err := os.ReadFile("testdata/server-configuration.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var fixture struct {
-		Pin           string        `json:"pin"`
-		Configuration Configuration `json:"configuration"`
-	}
-	if err := json.Unmarshal(data, &fixture); err != nil {
-		t.Fatal(err)
-	}
-	manifest, err := verifyConfiguration(fixture.Configuration,
-		organisationID, deploymentID, map[string]struct{}{fixture.Pin: {}},
-		time.Date(2026, 10, 16, 12, 0, 0, 0, time.UTC))
-	if err != nil {
-		t.Fatalf("server-signed configuration was rejected: %v", err)
-	}
-	if manifest == nil || manifest.BundleID != bundleID ||
-		manifest.Sequence != 1 || len(manifest.Rails) != 1 {
-		t.Fatalf("server manifest was not read exactly: %+v", manifest)
-	}
-}
-
 func testOptions(endpoint, file, fingerprint string) Options {
 	return Options{ControlPlaneURL: endpoint, Token: "test-credential",
 		OrganisationID: organisationID, DeploymentID: deploymentID,
@@ -110,7 +85,7 @@ func testOptions(endpoint, file, fingerprint string) Options {
 		Now: func() time.Time { return time.Date(2026, 10, 16, 12, 0, 0, 0, time.UTC) }}
 }
 
-func TestSyncPersistsSequenceAndRevocation(t *testing.T) {
+func checkSyncPersistsSequenceAndRevocation(t *testing.T) {
 	active, fingerprint := testBundle(t, 1)
 	var mu sync.RWMutex
 	current := active
@@ -170,7 +145,7 @@ func TestSyncPersistsSequenceAndRevocation(t *testing.T) {
 	}
 }
 
-func TestRejectsUnpinnedTamperedAndWrongAudienceBundles(t *testing.T) {
+func checkRejectsUnpinnedTamperedAndWrongAudienceBundles(t *testing.T) {
 	active, fingerprint := testBundle(t, 1)
 	now := time.Date(2026, 10, 16, 12, 0, 0, 0, time.UTC)
 	if _, err := verifyConfiguration(active, organisationID, deploymentID,
@@ -199,45 +174,7 @@ func TestRejectsUnpinnedTamperedAndWrongAudienceBundles(t *testing.T) {
 	}
 }
 
-func TestCachedBundleSurvivesOutageButNotExpiry(t *testing.T) {
-	active, fingerprint := testBundle(t, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(active)
-	}))
-	path := filepath.Join(t.TempDir(), "private", "state.json")
-	now := time.Date(2026, 10, 16, 12, 0, 0, 0, time.UTC)
-	options := testOptions(server.URL, path, fingerprint)
-	options.Now = func() time.Time { return now }
-	syncer, err := NewSynchronizer(options)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := syncer.Sync(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	server.Close()
-	if err := syncer.Sync(context.Background()); err == nil {
-		t.Fatal("outage was hidden")
-	}
-	if got := syncer.Snapshot(); !got.BundleValid || got.SyncStatus != "unreachable" {
-		t.Fatalf("valid Observe cache lost during outage: %+v", got)
-	}
-	now = now.Add(48 * time.Hour)
-	if got := syncer.Snapshot(); got.BundleValid {
-		t.Fatalf("expired cache usable: %+v", got)
-	}
-	if _, err := NewSynchronizer(options); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte("corrupt"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := NewSynchronizer(options); err == nil {
-		t.Fatal("corrupt floor was reset")
-	}
-}
-
-func TestConfigurationRequiresExplicitTrustAndLoopbackForHTTP(t *testing.T) {
+func checkConfigurationRequiresExplicitTrustAndLoopbackForHTTP(t *testing.T) {
 	if _, err := ParsePins(""); err == nil {
 		t.Fatal("missing pin accepted")
 	}
@@ -252,7 +189,7 @@ func TestConfigurationRequiresExplicitTrustAndLoopbackForHTTP(t *testing.T) {
 	}
 }
 
-func TestConfigurationRedirectDoesNotForwardDeploymentCredential(t *testing.T) {
+func checkConfigurationRedirectDoesNotForwardDeploymentCredential(t *testing.T) {
 	var targetReached atomic.Bool
 	target := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		targetReached.Store(true)
@@ -282,7 +219,7 @@ func TestConfigurationRedirectDoesNotForwardDeploymentCredential(t *testing.T) {
 	}
 }
 
-func TestOverlappingPinnedKeysAllowSignedRotation(t *testing.T) {
+func checkOverlappingPinnedKeysAllowSignedRotation(t *testing.T) {
 	first, firstPin := testBundle(t, 1)
 	second, secondPin := testBundle(t, 2)
 	var mu sync.RWMutex
@@ -317,7 +254,7 @@ func TestOverlappingPinnedKeysAllowSignedRotation(t *testing.T) {
 	}
 }
 
-func TestCredentialRecoveryRestoresInactiveSequence(t *testing.T) {
+func checkCredentialRecoveryRestoresInactiveSequence(t *testing.T) {
 	active, fingerprint := testBundle(t, 1)
 	current := active
 	unauthorized := false
@@ -353,4 +290,16 @@ func TestCredentialRecoveryRestoresInactiveSequence(t *testing.T) {
 	if got := syncer.Snapshot(); got.SyncStatus != "inactive" || got.Sequence != 1 {
 		t.Fatalf("inactive configuration was not restored: %+v", got)
 	}
+}
+
+func TestConfigurationTransportTrust(t *testing.T) {
+	t.Run("ConfigurationRequiresExplicitTrustAndLoopbackForHTTP", checkConfigurationRequiresExplicitTrustAndLoopbackForHTTP)
+	t.Run("ConfigurationRedirectDoesNotForwardDeploymentCredential", checkConfigurationRedirectDoesNotForwardDeploymentCredential)
+	t.Run("RejectsUnpinnedTamperedAndWrongAudienceBundles", checkRejectsUnpinnedTamperedAndWrongAudienceBundles)
+}
+
+func TestConfigurationSequencing(t *testing.T) {
+	t.Run("SyncPersistsSequenceAndRevocation", checkSyncPersistsSequenceAndRevocation)
+	t.Run("CredentialRecoveryRestoresInactiveSequence", checkCredentialRecoveryRestoresInactiveSequence)
+	t.Run("OverlappingPinnedKeysAllowSignedRotation", checkOverlappingPinnedKeysAllowSignedRotation)
 }

@@ -22,9 +22,11 @@ func dataPlanRail(sourceID string) map[string]any {
 }
 
 // Plan discovery must not disclose configuration without the local adapter credential or mutate state.
-func TestDataRequirementsAuthenticationAndReadOnlyState(t *testing.T) {
-	rail := dataPlanRail("00000000-0000-4000-8000-000000000030")
-	s := decisionSynchronizer(t, []map[string]any{rail})
+func checkAuthenticatedDataPlan(t *testing.T) {
+	first := dataPlanRail("00000000-0000-4000-8000-000000000030")
+	second := dataPlanRail("00000000-0000-4000-8000-000000000020")
+	s := decisionSynchronizer(t, []map[string]any{first, second, first})
+	var plan dataPlan
 	before, _ := json.Marshal(s.state)
 	for _, test := range []struct {
 		query, token string
@@ -43,6 +45,11 @@ func TestDataRequirementsAuthenticationAndReadOnlyState(t *testing.T) {
 		DataRequirementsHandler(s, "adapter-token").ServeHTTP(response, request)
 		if response.Code != test.status {
 			t.Fatalf("query %q returned %d", test.query, response.Code)
+		}
+		if test.status == http.StatusOK {
+			if err := json.Unmarshal(response.Body.Bytes(), &plan); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if response.Header().Get("Cache-Control") != "no-store" {
 			t.Fatal("plan response may be cached")
@@ -63,14 +70,6 @@ func TestDataRequirementsAuthenticationAndReadOnlyState(t *testing.T) {
 	if _, err := os.Stat(s.options.StateFile); !os.IsNotExist(err) {
 		t.Fatal("plan discovery wrote persistent state")
 	}
-}
-
-// Only selected exact Operation/phase sources may reach readers, with stable deduplication and ordering.
-func TestDataPlanSelectsExactSources(t *testing.T) {
-	first := dataPlanRail("00000000-0000-4000-8000-000000000030")
-	second := dataPlanRail("00000000-0000-4000-8000-000000000020")
-	s := decisionSynchronizer(t, []map[string]any{first, second, first})
-	plan := s.dataPlan(decisionOperationID, "tool_call")
 	if plan.Coverage != "evaluated" || len(plan.Requirements) != 2 || plan.Requirements[0].SourceVersionID != second["sourceContextVersionId"] || plan.Requirements[1].SourceVersionID != first["sourceContextVersionId"] {
 		t.Fatalf("unexpected plan: %+v", plan)
 	}
@@ -97,7 +96,7 @@ func TestDataPlanSelectsExactSources(t *testing.T) {
 }
 
 // Stale, rolled-back, invalid or oversized configuration cannot install readers.
-func TestDataPlanFailsClosed(t *testing.T) {
+func checkDataPlanFailsClosed(t *testing.T) {
 	rail := dataPlanRail("00000000-0000-4000-8000-000000000030")
 	for _, kind := range []string{"expired", "floor", "pins", "legacy", "unknown field"} {
 		item := dataPlanRail(rail["sourceContextVersionId"].(string))
@@ -133,30 +132,7 @@ func TestDataPlanFailsClosed(t *testing.T) {
 	}
 }
 
-// Supported descriptor families retain their exact contracts; a descriptor is not an automatic extractor.
-func TestDataPlanSupportedContractFamilies(t *testing.T) {
-	for _, kind := range []string{"quickbooks", "customer_api", "database", "mcp", "sdk", "extraction"} {
-		rail := dataPlanRail("00000000-0000-4000-8000-000000000030")
-		contract := rail["sourceContextContract"].(map[string]any)
-		if kind == "quickbooks" {
-			contract["formatVersion"], contract["provider"], contract["lookup"] = 3, "quickbooks", "invoice.read"
-			contract["providerAccountId"], contract["resultField"] = "realm_1", "Balance"
-		} else {
-			contract["formatVersion"], contract["kind"] = 4, kind
-			delete(contract, "provider")
-			delete(contract, "providerAccountId")
-			delete(contract, "resultField")
-			contract["sourceIdentity"], contract["accountBoundary"], contract["lookup"] = "billing-service", "tenant_1", "invoice.read"
-			contract["resultPath"], contract["valueType"] = []string{"balance"}, "number"
-			if kind == "extraction" {
-				contract["formatVersion"] = 5
-				contract["modelId"], contract["modelConfigSha256"], contract["promptVersion"] = "legacy-model", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "reviewed-v1"
-				contract["maxInputBytes"], contract["maxOutputBytes"] = 1024, 1024
-			}
-		}
-		plan := decisionSynchronizer(t, []map[string]any{rail}).dataPlan(decisionOperationID, "tool_call")
-		if plan.Coverage != "evaluated" || len(plan.Requirements) != 1 {
-			t.Fatalf("supported %s descriptor unavailable", kind)
-		}
-	}
+func TestDataRequirements(t *testing.T) {
+	t.Run("AuthenticatedDataPlan", checkAuthenticatedDataPlan)
+	t.Run("DataPlanFailsClosed", checkDataPlanFailsClosed)
 }

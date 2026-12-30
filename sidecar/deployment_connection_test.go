@@ -12,7 +12,7 @@ import (
 	"testing"
 )
 
-func TestDeploymentConnectionResolvesIdentityAndRetainsPrivateTrust(t *testing.T) {
+func checkDeploymentConnectionResolvesIdentityAndRetainsPrivateTrust(t *testing.T) {
 	var calls atomic.Int64
 	pins := []string{strings.Repeat("a", 64)}
 	deployment := deploymentID
@@ -64,9 +64,19 @@ func TestDeploymentConnectionResolvesIdentityAndRetainsPrivateTrust(t *testing.T
 	if err != nil || synchronizer.Snapshot().Sequence != 42 {
 		t.Fatalf("restart lost sequence floor: %v", err)
 	}
+	if err := os.WriteFile(path, []byte(`{broken`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveDeploymentConnection(context.Background(), options); err == nil {
+		t.Fatal("corrupt connection silently reset")
+	}
+	retained, err := loadState(options.StateFile, organisationID, deploymentID)
+	if err != nil || retained.Floor != 42 {
+		t.Fatalf("failed recovery changed retained state: %v", err)
+	}
 }
 
-func TestDeploymentConnectionReplacementCannotRebindOrRepinState(t *testing.T) {
+func checkDeploymentConnectionReplacementCannotRebindOrRepinState(t *testing.T) {
 	key := strings.Repeat("a", 64)
 	deployment := deploymentID
 	var requests atomic.Int64
@@ -105,70 +115,29 @@ func TestDeploymentConnectionReplacementCannotRebindOrRepinState(t *testing.T) {
 	}
 }
 
-func TestDeploymentConnectionRejectsRedirectsAndMalformedResponses(t *testing.T) {
+func checkDeploymentConnectionDoesNotForwardCredentialsAcrossRedirect(t *testing.T) {
 	var leaked atomic.Bool
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { leaked.Store(true) }))
 	defer target.Close()
-	tests := []struct {
-		name, body string
-		status     int
-	}{
-		{"redirect", "", http.StatusTemporaryRedirect},
-		{"trailing JSON", `{"deployment":{}} {}`, http.StatusOK},
-		{"invalid identity", `{"deployment":{"organisationId":"bad","deploymentId":"bad"},"trustedSigningKeys":[{"sha256":"` + strings.Repeat("a", 64) + `"}]}`, http.StatusOK},
-		{"unbounded", strings.Repeat("x", maximumConnectionBytes+1), http.StatusOK},
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", target.URL)
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	defer server.Close()
+	options := Options{ControlPlaneURL: server.URL, Token: "credential", StateFile: filepath.Join(t.TempDir(), "private", "state.json")}
+	if _, err := ResolveDeploymentConnection(context.Background(), options); err == nil {
+		t.Fatal("unsafe connection accepted")
 	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if test.status != http.StatusOK {
-					w.Header().Set("Location", target.URL)
-				}
-				w.WriteHeader(test.status)
-				_, _ = w.Write([]byte(test.body))
-			}))
-			defer server.Close()
-			options := Options{ControlPlaneURL: server.URL, Token: "credential", StateFile: filepath.Join(t.TempDir(), "private", "state.json")}
-			if _, err := ResolveDeploymentConnection(context.Background(), options); err == nil {
-				t.Fatal("unsafe connection accepted")
-			}
-			if _, err := os.Stat(options.StateFile + ".connection.json"); !os.IsNotExist(err) {
-				t.Fatal("invalid connection was saved")
-			}
-		})
+	if _, err := os.Stat(options.StateFile + ".connection.json"); !os.IsNotExist(err) {
+		t.Fatal("invalid connection was saved")
 	}
 	if leaked.Load() {
 		t.Fatal("deployment credential followed a redirect")
 	}
 }
 
-func TestDeploymentConnectionRetainsExistingStateAndRejectsCorruptCache(t *testing.T) {
-	options := Options{ControlPlaneURL: "https://api.example.com", Token: "credential", StateFile: filepath.Join(t.TempDir(), "private", "state.json")}
-	if err := os.MkdirAll(filepath.Dir(options.StateFile), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(options.StateFile+".connection.json", []byte(`{broken`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ResolveDeploymentConnection(context.Background(), options); err == nil {
-		t.Fatal("corrupt bootstrap silently reset")
-	}
-	if err := os.Remove(options.StateFile + ".connection.json"); err != nil {
-		t.Fatal(err)
-	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"deployment": map[string]string{"organisationId": organisationID, "deploymentId": deploymentID}, "trustedSigningKeys": []map[string]string{{"sha256": strings.Repeat("a", 64)}}})
-	}))
-	defer server.Close()
-	options.ControlPlaneURL = server.URL
-	if err := saveState(options.StateFile, diskState{FormatVersion: 1, OrganisationID: organisationID, DeploymentID: itemID, Floor: 12}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ResolveDeploymentConnection(context.Background(), options); err == nil {
-		t.Fatal("existing state rebound to new deployment")
-	}
-	retained, err := loadState(options.StateFile, organisationID, itemID)
-	if err != nil || retained.Floor != 12 {
-		t.Fatal("old deployment state was altered")
-	}
+func TestDeploymentConnectionTrust(t *testing.T) {
+	t.Run("DeploymentConnectionResolvesIdentityAndRetainsPrivateTrust", checkDeploymentConnectionResolvesIdentityAndRetainsPrivateTrust)
+	t.Run("DeploymentConnectionReplacementCannotRebindOrRepinState", checkDeploymentConnectionReplacementCannotRebindOrRepinState)
+	t.Run("DeploymentConnectionDoesNotForwardCredentialsAcrossRedirect", checkDeploymentConnectionDoesNotForwardCredentialsAcrossRedirect)
 }

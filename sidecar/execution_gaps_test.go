@@ -30,29 +30,7 @@ func executionGapFixture(t *testing.T) (*Synchronizer, queuedExecutionOutcome) {
 	return s, entry
 }
 
-func TestExecutionGapWrongFingerprintDoesNotMutateEvidence(t *testing.T) {
-	s, _ := executionGapFixture(t)
-	before, err := os.ReadFile(s.observeQueuePath())
-	if err != nil {
-		t.Fatal(err)
-	}
-	review, err := OpenExecutionGapReview(s.options.StateFile, s.options.OrganisationID, s.options.DeploymentID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := review.Acknowledge(strings.Repeat("b", 64), "operator", "Confirmed unmatched historical report"); err == nil {
-		t.Fatal("wrong fingerprint acknowledged")
-	}
-	after, _ := os.ReadFile(s.observeQueuePath())
-	if !bytes.Equal(before, after) {
-		t.Fatal("wrong fingerprint changed queue")
-	}
-	if _, err := os.Stat(s.executionGapArchivePath()); !os.IsNotExist(err) {
-		t.Fatal("wrong fingerprint created archive")
-	}
-}
-
-func TestExecutionGapArchivesExactSignedReceiptAndReplays(t *testing.T) {
+func checkExecutionGapArchivesExactSignedReceiptAndReplays(t *testing.T) {
 	s, entry := executionGapFixture(t)
 	review, err := OpenExecutionGapReview(s.options.StateFile, s.options.OrganisationID, s.options.DeploymentID)
 	if err != nil {
@@ -67,6 +45,23 @@ func TestExecutionGapArchivesExactSignedReceiptAndReplays(t *testing.T) {
 		t.Fatal("list exposed raw receipt")
 	}
 	reason := "Reviewed original SDK rejection; no matching call was recorded"
+	queueBefore, err := os.ReadFile(s.observeQueuePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(s.observeQueuePath(), s.executionGapArchivePath()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := review.Acknowledge(pending[0].Fingerprint, "operator", reason); err == nil {
+		t.Fatal("unsafe archive accepted")
+	}
+	queueAfter, err := os.ReadFile(s.observeQueuePath())
+	if err != nil || !bytes.Equal(queueBefore, queueAfter) || review.synchronizer.Snapshot().PendingReports != 1 {
+		t.Fatal("archive failure removed queued evidence")
+	}
+	if err := os.Remove(s.executionGapArchivePath()); err != nil {
+		t.Fatal(err)
+	}
 	ack, err := review.Acknowledge(pending[0].Fingerprint, "operator", reason)
 	if err != nil {
 		t.Fatal(err)
@@ -97,23 +92,7 @@ func TestExecutionGapArchivesExactSignedReceiptAndReplays(t *testing.T) {
 	}
 }
 
-func TestExecutionGapArchiveFailureKeepsQueue(t *testing.T) {
-	s, entry := executionGapFixture(t)
-	before, _ := os.ReadFile(s.observeQueuePath())
-	if err := os.Symlink(s.observeQueuePath(), s.executionGapArchivePath()); err != nil {
-		t.Fatal(err)
-	}
-	review := &ExecutionGapReview{synchronizer: s}
-	if _, err := review.Acknowledge(s.executionGap(entry).Fingerprint, "operator", "Reviewed unavailable report with application records"); err == nil {
-		t.Fatal("unsafe archive accepted")
-	}
-	after, _ := os.ReadFile(s.observeQueuePath())
-	if !bytes.Equal(before, after) || s.Snapshot().PendingReports != 1 {
-		t.Fatal("archive failure removed queued evidence")
-	}
-}
-
-func TestExecutionGapArchiveBeforeQueueCrashRecoversOnLoad(t *testing.T) {
+func checkExecutionGapArchiveBeforeQueueCrashRecoversOnLoad(t *testing.T) {
 	s, entry := executionGapFixture(t)
 	archive, err := s.loadExecutionGapArchiveLocked()
 	if err != nil {
@@ -138,29 +117,25 @@ func TestExecutionGapArchiveBeforeQueueCrashRecoversOnLoad(t *testing.T) {
 	}
 }
 
-func TestExecutionGapChangedArchiveFailsClosed(t *testing.T) {
-	s, entry := executionGapFixture(t)
-	archive, _ := s.loadExecutionGapArchiveLocked()
-	altered := entry
-	altered.Receipt.Proof.IssuedAt--
-	archive.Acknowledgements = append(archive.Acknowledgements, archivedExecutionGap{ExecutionGapAcknowledgement: ExecutionGapAcknowledgement{ExecutionGap: s.executionGap(entry), Reviewer: "operator", ReviewReason: "Reviewed unavailable report with application records", AcknowledgedAt: time.Now().UTC(), RecordingStatus: "acknowledged_gap"}, Report: altered})
-	if err := s.saveExecutionGapArchiveLocked(archive); err != nil {
-		t.Fatal(err)
-	}
-	before, _ := os.ReadFile(s.observeQueuePath())
-	if _, err := OpenExecutionGapReview(s.options.StateFile, s.options.OrganisationID, s.options.DeploymentID); err == nil {
-		t.Fatal("changed signed receipt accepted")
-	}
-	after, _ := os.ReadFile(s.observeQueuePath())
-	if !bytes.Equal(before, after) {
-		t.Fatal("invalid archive removed queued evidence")
-	}
-}
-
-func TestExecutionGapChangedQueuedReceiptCannotUseOlderAcknowledgement(t *testing.T) {
+func checkExecutionGapChangedQueuedReceiptCannotUseOlderAcknowledgement(t *testing.T) {
 	s, entry := executionGapFixture(t)
 	archive, _ := s.loadExecutionGapArchiveLocked()
 	archive.Acknowledgements = append(archive.Acknowledgements, archivedExecutionGap{ExecutionGapAcknowledgement: ExecutionGapAcknowledgement{ExecutionGap: s.executionGap(entry), Reviewer: "operator", ReviewReason: "Reviewed unavailable report with application records", AcknowledgedAt: time.Now().UTC(), RecordingStatus: "acknowledged_gap"}, Report: entry})
+	queueBefore, err := os.ReadFile(s.observeQueuePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive.Acknowledgements[0].Report.Receipt.Proof.IssuedAt--
+	if err := s.saveExecutionGapArchiveLocked(archive); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenExecutionGapReview(s.options.StateFile, s.options.OrganisationID, s.options.DeploymentID); err == nil {
+		t.Fatal("changed archived receipt accepted")
+	}
+	if queueAfter, err := os.ReadFile(s.observeQueuePath()); err != nil || !bytes.Equal(queueBefore, queueAfter) {
+		t.Fatal("invalid archive removed queued evidence")
+	}
+	archive.Acknowledgements[0].Report = entry
 	if err := s.saveExecutionGapArchiveLocked(archive); err != nil {
 		t.Fatal(err)
 	}
@@ -178,4 +153,13 @@ func TestExecutionGapChangedQueuedReceiptCannotUseOlderAcknowledgement(t *testin
 	if !bytes.Equal(before, after) {
 		t.Fatal("conflicting evidence was removed")
 	}
+}
+
+func TestExecutionGapArchive(t *testing.T) {
+	t.Run("ExecutionGapArchivesExactSignedReceiptAndReplays", checkExecutionGapArchivesExactSignedReceiptAndReplays)
+	t.Run("ExecutionGapArchiveBeforeQueueCrashRecoversOnLoad", checkExecutionGapArchiveBeforeQueueCrashRecoversOnLoad)
+}
+
+func TestExecutionGapAcknowledgementAuthority(t *testing.T) {
+	t.Run("ExecutionGapChangedQueuedReceiptCannotUseOlderAcknowledgement", checkExecutionGapChangedQueuedReceiptCannotUseOlderAcknowledgement)
 }

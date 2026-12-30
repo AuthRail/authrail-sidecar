@@ -18,7 +18,7 @@ func (transport *unavailableApprovalTransport) RoundTrip(*http.Request) (*http.R
 	return nil, errors.New("control plane unavailable")
 }
 
-func TestApprovalPermitClaimUsesSidecarCredentialOnce(t *testing.T) {
+func checkApprovalPermitClaimUsesSidecarCredentialOnce(t *testing.T) {
 	const actionID = "00000000-0000-4000-8000-000000000001"
 	const requestID = "00000000-0000-4000-8000-000000000002"
 	const permitID = "00000000-0000-4000-8000-000000000003"
@@ -54,30 +54,19 @@ func TestApprovalPermitClaimUsesSidecarCredentialOnce(t *testing.T) {
 	if response.Code != http.StatusCreated || posts != 1 {
 		t.Fatalf("claim was not forwarded exactly once: %d %d", response.Code, posts)
 	}
-}
 
-func TestApprovalPermitClaimFailsClosedWhenControlPlaneIsOffline(t *testing.T) {
 	transport := &unavailableApprovalTransport{}
-	syncer := &Synchronizer{options: Options{ControlPlaneURL: "http://localhost.invalid",
-		Token: "deployment-secret", Client: &http.Client{Transport: transport}}}
-	claim := approvalClaim{
-		ApprovalRequestID: "00000000-0000-4000-8000-000000000002",
-		ActionID:          "00000000-0000-4000-8000-000000000001",
-		InputSHA256:       strings.Repeat("a", 64),
-		KeySHA256:         strings.Repeat("b", 64),
-		Proof:             IdentityProof{IssuedAt: 1, ExpiresAt: 2, Signature: "signature"},
-	}
-	body, _ := json.Marshal(claim)
-	request := httptest.NewRequest(http.MethodPost, "/approval-permits/claim", bytes.NewReader(body))
+	syncer.options.Client = &http.Client{Transport: transport}
+	request = httptest.NewRequest(http.MethodPost, "/approval-permits/claim", bytes.NewReader(body))
 	request.Header.Set("Authorization", "Bearer "+strings.Repeat("c", 32))
-	response := httptest.NewRecorder()
-	ApprovalPermitHandler(syncer, strings.Repeat("c", 32)).ServeHTTP(response, request)
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
 	if response.Code != http.StatusServiceUnavailable || transport.calls != 1 {
 		t.Fatalf("offline claim was not failed closed exactly once: %d %d", response.Code, transport.calls)
 	}
 }
 
-func TestApprovalPermitRecoveryReadsOnlyExistingClaim(t *testing.T) {
+func checkApprovalPermitRecoveryReadsOnlyExistingClaim(t *testing.T) {
 	const actionID = "00000000-0000-4000-8000-000000000001"
 	const requestID = "00000000-0000-4000-8000-000000000002"
 	const permitID = "00000000-0000-4000-8000-000000000003"
@@ -115,7 +104,7 @@ func TestApprovalPermitRecoveryReadsOnlyExistingClaim(t *testing.T) {
 }
 
 // Status polling must authenticate, remain read-only and never relay unrelated review details.
-func TestApprovalStatusPreservesExactBindingWithoutClaiming(t *testing.T) {
+func checkApprovalStatusPreservesExactBindingWithoutClaiming(t *testing.T) {
 	const actionID = "00000000-0000-4000-8000-000000000001"
 	const requestID = "00000000-0000-4000-8000-000000000002"
 	reads := 0
@@ -177,4 +166,10 @@ func TestApprovalStatusPreservesExactBindingWithoutClaiming(t *testing.T) {
 	if response := perform(true); response.Code != 503 || reads != 5 {
 		t.Fatal("unrelated Action status accepted")
 	}
+}
+
+func TestApprovalPermitLifecycle(t *testing.T) {
+	t.Run("ApprovalPermitClaimUsesSidecarCredentialOnce", checkApprovalPermitClaimUsesSidecarCredentialOnce)
+	t.Run("ApprovalPermitRecoveryReadsOnlyExistingClaim", checkApprovalPermitRecoveryReadsOnlyExistingClaim)
+	t.Run("ApprovalStatusPreservesExactBindingWithoutClaiming", checkApprovalStatusPreservesExactBindingWithoutClaiming)
 }

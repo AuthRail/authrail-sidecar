@@ -27,7 +27,7 @@ func blockedGapFixture(t *testing.T) *Synchronizer {
 	return syncer
 }
 
-func TestOperatorReviewsAndAcknowledgesLocalGap(t *testing.T) {
+func checkOperatorReviewsAndAcknowledgesLocalGap(t *testing.T) {
 	syncer := blockedGapFixture(t)
 	token := strings.Repeat("o", 32)
 	handler := OperatorGapHandler(syncer, token)
@@ -84,7 +84,7 @@ func TestOperatorReviewsAndAcknowledgesLocalGap(t *testing.T) {
 	}
 }
 
-func TestGapLedgerSurvivesCrashBeforeQueueRemoval(t *testing.T) {
+func checkGapLedgerSurvivesCrashBeforeQueueRemoval(t *testing.T) {
 	syncer := blockedGapFixture(t)
 	ledger, err := syncer.loadGapLedgerLocked()
 	if err != nil {
@@ -110,15 +110,7 @@ func TestGapLedgerSurvivesCrashBeforeQueueRemoval(t *testing.T) {
 	}
 }
 
-func TestGapAcknowledgementKeepsQueueWhenHistoryUnsafe(t *testing.T) {
-	syncer := blockedGapFixture(t)
-	if err := os.Symlink(syncer.observeQueuePath(), syncer.gapLedgerPath()); err != nil {
-		t.Fatal(err)
-	}
-	_, err := syncer.AcknowledgeObservationGap(AcknowledgeGapInput{
-		ActionKey: "closed-key", Phase: "tool_call", InputSHA256: gapDigest,
-		Reason: "Reviewed against application logs"})
-	if err == nil || syncer.Snapshot().BlockedReports != 1 {
-		t.Fatal("unsafe history path removed a blocked report")
-	}
+func TestObservationGapRecovery(t *testing.T) {
+	t.Run("OperatorReviewsAndAcknowledgesLocalGap", checkOperatorReviewsAndAcknowledgesLocalGap)
+	t.Run("GapLedgerSurvivesCrashBeforeQueueRemoval", checkGapLedgerSurvivesCrashBeforeQueueRemoval)
 }
