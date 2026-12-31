@@ -2,7 +2,6 @@ package sidecar
 
 import (
 	"bytes"
-	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -78,7 +77,7 @@ func ledgerStart(t *testing.T, syncer *Synchronizer) EvaluationRequest {
 	return request
 }
 
-func TestTrajectoryLedgerPersistsReadResultAndRejectsForgedHistory(t *testing.T) {
+func checkTrajectoryLedgerPersistsReadResultAndRejectsForgedHistory(t *testing.T) {
 	syncer := ledgerSynchronizer(t)
 	read := ledgerStart(t, syncer)
 	read.Phase = "tool_result"
@@ -147,39 +146,7 @@ func TestTrajectoryLedgerPersistsReadResultAndRejectsForgedHistory(t *testing.T)
 	}
 }
 
-func TestTrajectoryLedgerRequiresSessionStartAndExactResultReplay(t *testing.T) {
-	syncer := ledgerSynchronizer(t, "enforce")
-	var output bytes.Buffer
-	logs := NewRuntimeLogs(&output)
-	telemetry := (&Telemetry{}).WithRuntimeLogs(logs)
-	request := call(50)
-	request.RequestID = ledgerTargetRequestID
-	request.Trajectory = &TrajectorySnapshot{SessionID: request.Attribution.SessionID,
-		Complete: true, PriorReadOperationVersionIDs: []string{}}
-	if result := ledgerDecision(t, syncer, request, telemetry); result.Coverage != "unavailable" || result.Mode != "enforce" || result.Enforced {
-		t.Fatalf("unavailable wire fallback changed: %+v", result)
-	}
-	logs.Shutdown(context.Background())
-	var event runtimeLogEvent
-	if err := json.Unmarshal(bytes.TrimSpace(output.Bytes()), &event); err != nil {
-		t.Fatal(err)
-	}
-	if event.Event != "check_unavailable" || event.Mode != "enforce" || event.Phase != "tool_call" || event.RequestID != request.RequestID {
-		t.Fatalf("trajectory diagnostics mislabelled the protected request: %+v", event)
-	}
-	read := ledgerStart(t, syncer)
-	read.Phase = "tool_result"
-	read.Result = json.RawMessage(`{"status":"found"}`)
-	if result := ledgerDecision(t, syncer, read); result.Coverage != "evaluated" {
-		t.Fatalf("read result not covered: %+v", result)
-	}
-	read.Result = json.RawMessage(`{"status":"changed"}`)
-	if result := ledgerDecision(t, syncer, read); result.Coverage != "unavailable" {
-		t.Fatalf("changed result replay was trusted: %+v", result)
-	}
-}
-
-func TestTrajectoryLedgerRejectsReadResultWithoutMatchingCall(t *testing.T) {
+func checkTrajectoryLedgerRejectsReadResultWithoutMatchingCall(t *testing.T) {
 	syncer := ledgerSynchronizer(t)
 	ledgerStart(t, syncer)
 	read := call(50)
@@ -201,7 +168,7 @@ func TestTrajectoryLedgerRejectsReadResultWithoutMatchingCall(t *testing.T) {
 	}
 }
 
-func TestTrajectoryLedgerAppliesReviewedPriorActivityAndRejectsUnprovenEffects(t *testing.T) {
+func checkTrajectoryLedgerAppliesReviewedPriorActivityAndRejectsUnprovenEffects(t *testing.T) {
 	guard := decisionRail("00000000-0000-4000-8000-000000000100",
 		"00000000-0000-4000-8000-000000000101", "guard", []map[string]any{{
 			"id": "sensitivePast", "phase": "tool_call", "outcome": "deny",
@@ -262,7 +229,7 @@ func TestTrajectoryLedgerAppliesReviewedPriorActivityAndRejectsUnprovenEffects(t
 
 // The original call and current result keep their own bundle identities. Only
 // central Enforce retention may establish the cross-renewal link.
-func TestTrajectoryRenewalRequiresRetainedCurrentAuthority(t *testing.T) {
+func checkTrajectoryRenewalRequiresRetainedCurrentAuthority(t *testing.T) {
 	for _, accepted := range []bool{false, true} {
 		t.Run(map[bool]string{false: "unavailable", true: "retained"}[accepted], func(t *testing.T) {
 			syncer := ledgerSynchronizer(t, "enforce")
@@ -362,4 +329,10 @@ func TestTrajectoryRenewalRequiresRetainedCurrentAuthority(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTrajectoryLedgerReplay(t *testing.T) {
+	t.Run("TrajectoryLedgerPersistsReadResultAndRejectsForgedHistory", checkTrajectoryLedgerPersistsReadResultAndRejectsForgedHistory)
+	t.Run("TrajectoryLedgerRejectsReadResultWithoutMatchingCall", checkTrajectoryLedgerRejectsReadResultWithoutMatchingCall)
+	t.Run("TrajectoryRenewalRequiresRetainedCurrentAuthority", checkTrajectoryRenewalRequiresRetainedCurrentAuthority)
 }

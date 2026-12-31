@@ -12,12 +12,16 @@ import (
 )
 
 // Individually valid call/result objects must fit the envelope after execution.
-func TestEvaluationEnvelopeAccommodatesBoundedArgumentsAndResult(t *testing.T) {
+func TestEvaluationWireContract(t *testing.T) {
 	syncer := decisionSynchronizer(t, nil)
 	request := call(50)
 	request.Phase = "tool_result"
 	object := json.RawMessage(`{"padding":"` + strings.Repeat("x", 64*1024-len(`{"padding":""}`)) + `"}`)
 	request.Arguments, request.Result = object, object
+	request.FactResolutions = []FactResolution{{SourceVersionID: "00000000-0000-4000-8000-000000000040",
+		Lookup: "invoice.read", LookupKey: "invoice_123", AuthenticatedExecutor: true,
+		Status: "ok", ObservedAt: syncer.options.Now().Format(time.RFC3339Nano),
+		Value: map[string]any{"balance": int64(9007199254740993)}}}
 	body, err := json.Marshal(signedCall(t, syncer, request, "bounded-result"))
 	if err != nil || len(body) <= 128*1024 {
 		t.Fatalf("fixture must exceed old envelope bound: %d %v", len(body), err)
@@ -43,10 +47,27 @@ func TestEvaluationEnvelopeAccommodatesBoundedArgumentsAndResult(t *testing.T) {
 	if status := post(body); status != http.StatusOK {
 		t.Fatalf("valid bounded result rejected by envelope: HTTP %d", status)
 	}
+	changed := bytes.Replace(body, []byte("9007199254740993"), []byte("9007199254740994"), 1)
+	if status := post(changed); status != http.StatusUnauthorized {
+		t.Fatalf("changed numeric fact escaped signature verification: HTTP %d", status)
+	}
 	// Whitespace still consumes the transport budget even after a valid object.
 	oversized := append(append([]byte(nil), body...), bytes.Repeat([]byte(" "), 512*1024-len(body)+1)...)
 	if status := post(oversized); status != http.StatusBadRequest {
 		t.Fatalf("oversized evaluation envelope accepted: HTTP %d", status)
+	}
+	for _, phase := range []string{"tool_call", "tool_result"} {
+		lossy := call(50)
+		lossy.Phase = phase
+		unsafeNumber := json.RawMessage(`{"amount":9007199254740993}`)
+		if phase == "tool_call" {
+			lossy.Arguments = unsafeNumber
+		} else {
+			lossy.Result = unsafeNumber
+		}
+		if _, err := syncer.Evaluate(lossy); err == nil {
+			t.Fatalf("lossy %s number reached the evaluator", phase)
+		}
 	}
 }
 

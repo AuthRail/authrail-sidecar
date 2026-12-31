@@ -12,9 +12,10 @@ import (
 	"time"
 )
 
-func TestHostedCacheIsolationTrustAndInvalidation(t *testing.T) {
+func checkHostedCacheIsolationTrustAndInvalidation(t *testing.T) {
 	policy := decisionRail("00000000-0000-4000-8000-000000000012", "00000000-0000-4000-8000-000000000013", "policy", []map[string]any{{"id": "ordinary", "when": decisionCondition("lte", 100), "outcome": "allow"}})
-	syncer := decisionSynchronizerMode(t, []map[string]any{policy}, "enforce")
+	sourceID := "00000000-0000-4000-8000-000000000030"
+	syncer := decisionSynchronizerMode(t, []map[string]any{policy, dataPlanRail(sourceID)}, "enforce")
 	configuration, _ := json.Marshal(syncer.state.Current)
 	digest := sha256.Sum256(configuration)
 	input := hostedRequest{HostedBinding: HostedBinding{organisationID, deploymentID, bundleID, 1, hex.EncodeToString(digest[:])}, ActionKey: "one",
@@ -38,6 +39,24 @@ func TestHostedCacheIsolationTrustAndInvalidation(t *testing.T) {
 	input.Configuration = ""
 	if w := invoke("/evaluate", input); w.Code != 200 {
 		t.Fatalf("cache hit: %d", w.Code)
+	}
+	planRequest := map[string]any{
+		"organisationId": organisationID, "deploymentId": deploymentID, "bundleId": bundleID,
+		"sequence": 1, "configurationSha256": input.ConfigurationSHA256,
+		"operationVersionId": decisionOperationID, "phase": "tool_call", "trustedPins": input.TrustedPins,
+	}
+	planResponse := invoke("/data-requirements", planRequest)
+	var result struct {
+		Plan dataPlan `json:"plan"`
+	}
+	if planResponse.Code != 200 || json.Unmarshal(planResponse.Body.Bytes(), &result) != nil ||
+		result.Plan.Coverage != "evaluated" || len(result.Plan.Requirements) != 1 ||
+		result.Plan.Requirements[0].SourceVersionID != sourceID {
+		t.Fatalf("cached configuration lost reviewed Data plan: %d %s", planResponse.Code, planResponse.Body.String())
+	}
+	planRequest["trustedPins"] = []string{strings.Repeat("a", 64)}
+	if response := invoke("/data-requirements", planRequest); response.Code != 409 {
+		t.Fatalf("cached plan bypassed current signer trust: %d", response.Code)
 	}
 	rounded := input
 	rounded.Request.Arguments = json.RawMessage(`{"amount":0.1}`)
@@ -85,41 +104,6 @@ func TestHostedCacheIsolationTrustAndInvalidation(t *testing.T) {
 	}
 }
 
-func TestHostedDataRequirementsUseTheVerifiedLocalPlan(t *testing.T) {
-	source := "00000000-0000-4000-8000-000000000030"
-	syncer := decisionSynchronizer(t, []map[string]any{dataPlanRail(source)})
-	configuration, _ := json.Marshal(syncer.state.Current)
-	digest := sha256.Sum256(configuration)
-	hosted := NewHostedEvaluator(nil)
-	hosted.now = syncer.options.Now
-	input := map[string]any{
-		"organisationId": organisationID, "deploymentId": deploymentID, "bundleId": bundleID,
-		"sequence": 1, "configurationSha256": hex.EncodeToString(digest[:]),
-		"operationVersionId": decisionOperationID, "phase": "tool_call",
-		"trustedPins": []string{syncer.state.Current.Bundle.VerificationKey.SHA256},
-	}
-	invoke := func() *httptest.ResponseRecorder {
-		body, _ := json.Marshal(input)
-		w := httptest.NewRecorder()
-		hosted.Handler().ServeHTTP(w, httptest.NewRequest("POST", "/data-requirements", bytes.NewReader(body)))
-		return w
-	}
-	if w := invoke(); w.Code != 409 || !strings.Contains(w.Body.String(), "CONFIGURATION_REQUIRED") {
-		t.Fatalf("cache miss: %d %s", w.Code, w.Body.String())
-	}
-	input["configuration"] = string(configuration)
-	w := invoke()
-	var result struct {
-		Plan dataPlan `json:"plan"`
-	}
-	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil ||
-		result.Plan.Coverage != "evaluated" || len(result.Plan.Requirements) != 1 ||
-		result.Plan.Requirements[0].SourceVersionID != source {
-		t.Fatalf("selected data plan: %d %s", w.Code, w.Body.String())
-	}
-	delete(input, "configuration")
-	input["trustedPins"] = []string{strings.Repeat("a", 64)}
-	if w := invoke(); w.Code != 409 {
-		t.Fatalf("cached plan bypassed current signer trust: %d", w.Code)
-	}
+func TestHostedEvaluatorConfigurationBoundary(t *testing.T) {
+	t.Run("HostedCacheIsolationTrustAndInvalidation", checkHostedCacheIsolationTrustAndInvalidation)
 }

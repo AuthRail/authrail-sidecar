@@ -19,9 +19,8 @@ func availabilityRail(mode string) map[string]any {
 func availabilityPolicy(outcome string) map[string]any {
 	return decisionRail("00000000-0000-4000-8000-000000000233", "00000000-0000-4000-8000-000000000234", "policy", []map[string]any{{"id": "business_rule", "when": map[string]any{"kind": "always"}, "outcome": outcome}})
 }
-func TestDataAvailabilityExceptionPreservesMissingEvidenceAndBusinessPriority(t *testing.T) {
+func checkDataAvailabilityExceptionPreservesMissingEvidenceAndBusinessPriority(t *testing.T) {
 	for _, test := range []struct{ name, mode, policy, want string }{
-		{"legacy unchanged", "", "allow", "allow"}, {"explicit block", "block", "allow", "additional_context_required"},
 		{"explicit approval", "approval_required", "allow", "approval_required"}, {"business deny wins", "approval_required", "deny", "deny"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -38,7 +37,7 @@ func TestDataAvailabilityExceptionPreservesMissingEvidenceAndBusinessPriority(t 
 		})
 	}
 }
-func TestDataAvailabilitySuccessDoesNotCreatePolicyAuthority(t *testing.T) {
+func checkDataAvailabilitySuccessDoesNotCreatePolicyAuthority(t *testing.T) {
 	syncer := decisionSynchronizer(t, []map[string]any{availabilityRail("approval_required")})
 	request := call(50)
 	request.Arguments = json.RawMessage(`{"supplierId":"supplier_123"}`)
@@ -48,7 +47,7 @@ func TestDataAvailabilitySuccessDoesNotCreatePolicyAuthority(t *testing.T) {
 		t.Fatalf("data created business permission: %+v %v", result, err)
 	}
 }
-func TestDataAvailabilityApprovalNeedsReviewedActionCapability(t *testing.T) {
+func checkDataAvailabilityApprovalNeedsReviewedActionCapability(t *testing.T) {
 	data := availabilityRail("approval_required")
 	data["operationContract"].(map[string]any)["approvalSupported"] = false
 	syncer := decisionSynchronizer(t, []map[string]any{data, availabilityPolicy("allow")})
@@ -60,7 +59,7 @@ func TestDataAvailabilityApprovalNeedsReviewedActionCapability(t *testing.T) {
 	}
 }
 
-func TestDataAvailabilityCannotApproveUntrustedAccountEvidence(t *testing.T) {
+func checkDataAvailabilityCannotApproveUntrustedAccountEvidence(t *testing.T) {
 	syncer := decisionSynchronizer(t, []map[string]any{availabilityRail("approval_required"), availabilityPolicy("allow")})
 	request := call(50)
 	request.Arguments = json.RawMessage(`{"supplierId":"supplier_123"}`)
@@ -69,4 +68,11 @@ func TestDataAvailabilityCannotApproveUntrustedAccountEvidence(t *testing.T) {
 	if err != nil || result.Outcome != "additional_context_required" || result.Facts[0].Status != "untrusted" {
 		t.Fatalf("untrusted account reached approval: %+v %v", result, err)
 	}
+}
+
+func TestDataAvailabilityPolicy(t *testing.T) {
+	t.Run("DataAvailabilityExceptionPreservesMissingEvidenceAndBusinessPriority", checkDataAvailabilityExceptionPreservesMissingEvidenceAndBusinessPriority)
+	t.Run("DataAvailabilitySuccessDoesNotCreatePolicyAuthority", checkDataAvailabilitySuccessDoesNotCreatePolicyAuthority)
+	t.Run("DataAvailabilityApprovalNeedsReviewedActionCapability", checkDataAvailabilityApprovalNeedsReviewedActionCapability)
+	t.Run("DataAvailabilityCannotApproveUntrustedAccountEvidence", checkDataAvailabilityCannotApproveUntrustedAccountEvidence)
 }

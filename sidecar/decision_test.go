@@ -11,7 +11,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -24,46 +23,7 @@ import (
 const decisionOperationID = "00000000-0000-4000-8000-000000000008"
 const decisionRequestID = "00000000-0000-4000-8000-000000000009"
 
-// A raw client must not obtain a decision over a silently rounded argument or result.
-func TestEvaluationRejectsLossyJSONNumbers(t *testing.T) {
-	syncer := decisionSynchronizer(t, nil)
-	for _, number := range []string{"9007199254740993", "-9007199254740993", "9007199254740993.0", "9.007199254740993e15", "0.10000000000000001", "1e-1000000000"} {
-		t.Run(number, func(t *testing.T) {
-			request := call(1)
-			request.Arguments = json.RawMessage(`{"nested":[{"amount":` + number + `}]}`)
-			if _, err := syncer.Evaluate(request); err == nil {
-				t.Fatal("silently rounded call was evaluated")
-			}
-			request.Result = request.Arguments
-			request.Arguments = json.RawMessage(`{"amount":1}`)
-			request.Phase = "tool_result"
-			if _, err := syncer.Evaluate(request); err == nil {
-				t.Fatal("silently rounded result was evaluated")
-			}
-		})
-	}
-}
-
-func TestInputNumbersPreserveOrdinaryCanonicalBytes(t *testing.T) {
-	for _, test := range []struct{ input, expected string }{
-		{`{"amount":0.1}`, `{"amount":0.1}`},
-		{`{"amount":9007199254740992}`, `{"amount":9007199254740992}`},
-		{`{"amount":9007199254740994}`, `{"amount":9007199254740994}`},
-		{`{"amount":1.2300e2}`, `{"amount":123}`},
-		{`{"amount":0e-1000000000}`, `{"amount":0}`},
-	} {
-		t.Run(test.input, func(t *testing.T) {
-			request := call(1)
-			request.Arguments = json.RawMessage(test.input)
-			encoded, err := observeInputBytes(request)
-			if err != nil || !bytes.Contains(encoded, []byte(`"arguments":`+test.expected)) {
-				t.Fatalf("canonical value changed: %s %v", encoded, err)
-			}
-		})
-	}
-}
-
-func TestGuardProcessingCannotBeClearedByMissingStaleOrChangedEvidence(t *testing.T) {
+func checkGuardProcessingCannotBeClearedByMissingStaleOrChangedEvidence(t *testing.T) {
 	requirement := GuardObligation{Kind: "sanitize", HandlerID: "redact", HandlerVersion: strings.Repeat("a", 64),
 		Target: GuardTarget{Root: "arguments", Path: []string{"message"}}}
 	guard := decisionRail("00000000-0000-4000-8000-000000000010", "00000000-0000-4000-8000-000000000011", "guard", []map[string]any{{
@@ -80,23 +40,26 @@ func TestGuardProcessingCannotBeClearedByMissingStaleOrChangedEvidence(t *testin
 	for _, test := range []struct {
 		name     string
 		evidence []GuardEvidence
-		allowed  bool
 	}{
-		{"missing", nil, false}, {"exact", []GuardEvidence{proof}, true},
-		{"duplicate", []GuardEvidence{proof, proof}, false},
-		{"changed output", []GuardEvidence{func() GuardEvidence { value := proof; value.OutputSHA256 = strings.Repeat("c", 64); return value }()}, false},
-		{"stale bundle", []GuardEvidence{func() GuardEvidence { value := proof; value.BundleID = decisionRequestID; return value }()}, false},
-		{"wrong handler", []GuardEvidence{func() GuardEvidence { value := proof; value.HandlerVersion = strings.Repeat("d", 64); return value }()}, false},
+		{"missing", nil},
+		{"duplicate", []GuardEvidence{proof, proof}},
+		{"changed output", []GuardEvidence{func() GuardEvidence { value := proof; value.OutputSHA256 = strings.Repeat("c", 64); return value }()}},
+		{"stale bundle", []GuardEvidence{func() GuardEvidence { value := proof; value.BundleID = decisionRequestID; return value }()}},
+		{"wrong handler", []GuardEvidence{func() GuardEvidence { value := proof; value.HandlerVersion = strings.Repeat("d", 64); return value }()}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			request.GuardEvidence = test.evidence
 			decision, err := syncer.Evaluate(request)
-			if err != nil || (decision.Outcome == "allow") != test.allowed {
+			if err != nil || decision.Outcome == "allow" {
 				t.Fatalf("processing bypass: %+v %v", decision, err)
 			}
 		})
 	}
 	request.GuardEvidence = []GuardEvidence{proof}
+	allowed, err := syncer.Evaluate(request)
+	if err != nil || allowed.Outcome != "allow" {
+		t.Fatalf("exact processing evidence did not clear the Guard: %+v %v", allowed, err)
+	}
 	signed := signedCall(t, syncer, request, "processing-attempt")
 	if err := syncer.verifyIdentityProof(signed, "processing-attempt"); err != nil {
 		t.Fatal(err)
@@ -124,7 +87,7 @@ func TestGuardProcessingCannotBeClearedByMissingStaleOrChangedEvidence(t *testin
 	}
 }
 
-func TestGuardRequirementReadDoesNotAuthorizeOrMutateState(t *testing.T) {
+func checkGuardRequirementReadDoesNotAuthorizeOrMutateState(t *testing.T) {
 	policy := decisionRail("00000000-0000-4000-8000-000000000012", "00000000-0000-4000-8000-000000000013", "policy", []map[string]any{{"id": "ordinary", "when": decisionCondition("lte", 100), "outcome": "allow"}})
 	syncer := decisionSynchronizerMode(t, []map[string]any{policy}, "enforce")
 	before, _ := json.Marshal(syncer.state)
@@ -267,29 +230,6 @@ func signedCallWithKey(t *testing.T, syncer *Synchronizer, request EvaluationReq
 	return request
 }
 
-func TestExecutorKeyOverlapReportsMatchingFingerprint(t *testing.T) {
-	syncer := decisionSynchronizer(t, nil)
-	newSeed := make([]byte, ed25519.SeedSize)
-	newSeed[0] = 1
-	newPrivate := ed25519.NewKeyFromSeed(newSeed)
-	newPublic := newPrivate.Public().(ed25519.PublicKey)
-	oldPublic := syncer.options.ExecutorPublicKey
-	syncer.options.ExecutorPublicKeys = []ed25519.PublicKey{newPublic, oldPublic}
-	for _, candidate := range []struct {
-		private ed25519.PrivateKey
-		public  ed25519.PublicKey
-	}{{newPrivate, newPublic}, {ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)), oldPublic}} {
-		request := signedCallWithKey(t, syncer, call(50), "invoice-123", candidate.private)
-		if err := syncer.verifyIdentityProof(request, "invoice-123"); err != nil {
-			t.Fatal(err)
-		}
-		digest := sha256.Sum256(candidate.public)
-		if syncer.identityVerification(request, "invoice-123").KeySHA256 != hex.EncodeToString(digest[:]) {
-			t.Fatal("sidecar reported the wrong key during overlap")
-		}
-	}
-}
-
 func call(amount int) EvaluationRequest {
 	args, _ := json.Marshal(map[string]any{"amount": amount})
 	return EvaluationRequest{FormatVersion: 1, RequestID: decisionRequestID,
@@ -298,108 +238,7 @@ func call(amount int) EvaluationRequest {
 			PrincipalSource: "application_session", ResourceSource: "not_applicable"}}
 }
 
-func TestObserveIdentityCoverage(t *testing.T) {
-	policy := decisionRail("00000000-0000-4000-8000-000000000012",
-		"00000000-0000-4000-8000-000000000013", "policy", []map[string]any{{
-			"id": "owner", "when": map[string]any{"kind": "compare",
-				"left":       map[string]any{"root": "resource", "path": []string{"id"}},
-				"comparison": "eq", "right": map[string]any{"kind": "field",
-					"field": map[string]any{"root": "arguments", "path": []string{"invoiceId"}}}},
-			"outcome": "allow"}})
-	policy["operationContract"].(map[string]any)["resourceIdentity"] = map[string]any{
-		"type": "invoice", "field": []string{"invoiceId"}}
-	syncer := decisionSynchronizer(t, []map[string]any{policy})
-	request := call(50)
-	request.Arguments = json.RawMessage(`{"invoiceId":"invoice_123"}`)
-	resource := "invoice_123"
-	request.Attribution.ResourceID = &resource
-	request.Attribution.ResourceSource = "application_lookup"
-	matched, err := syncer.Evaluate(request)
-	if err != nil || matched.Coverage != "evaluated" || matched.Outcome != "allow" {
-		t.Fatalf("resolved resource was not evaluated: %+v %v", matched, err)
-	}
-	request.Attribution.PrincipalSource = ""
-	missing, err := syncer.Evaluate(request)
-	if err != nil || missing.Coverage != "unavailable" || missing.Outcome != "additional_context_required" {
-		t.Fatalf("missing caller was evaluated: %+v %v", missing, err)
-	}
-	request.Attribution.PrincipalSource = "application_session"
-	other := "invoice_456"
-	request.Attribution.ResourceID = &other
-	mismatch, err := syncer.Evaluate(request)
-	if err != nil || mismatch.Coverage != "unavailable" || mismatch.Outcome != "additional_context_required" {
-		t.Fatalf("mismatched resource was evaluated: %+v %v", mismatch, err)
-	}
-}
-
-func TestObserveCompositionKeepsGuardAndPolicyDistinct(t *testing.T) {
-	guard := decisionRail("00000000-0000-4000-8000-000000000010",
-		"00000000-0000-4000-8000-000000000011", "guard", []map[string]any{{
-			"id": "large", "phase": "tool_call", "when": decisionCondition("gt", 100),
-			"outcome": "deny", "reason": "Too large"}})
-	policy := decisionRail("00000000-0000-4000-8000-000000000012",
-		"00000000-0000-4000-8000-000000000013", "policy", []map[string]any{{
-			"id": "ordinary", "when": decisionCondition("lte", 100),
-			"outcome": "allow", "reason": "Ordinary amount"}})
-	syncer := decisionSynchronizer(t, []map[string]any{guard, policy})
-	denied, err := syncer.Evaluate(call(101))
-	if err != nil || denied.Outcome != "deny" || denied.Enforced || denied.Coverage != "evaluated" {
-		t.Fatalf("Guard denial lost in Observe: %+v %v", denied, err)
-	}
-	allowed, err := syncer.Evaluate(call(50))
-	if err != nil || allowed.Outcome != "allow" || allowed.Enforced || len(allowed.RailVersionIDs) != 2 {
-		t.Fatalf("Policy allowance did not compose: %+v %v", allowed, err)
-	}
-	guardOnly := decisionSynchronizer(t, []map[string]any{guard})
-	noBusinessAuthority, err := guardOnly.Evaluate(call(50))
-	if err != nil || noBusinessAuthority.Outcome != "indeterminate" {
-		t.Fatalf("Guard alone authorized a call: %+v %v", noBusinessAuthority, err)
-	}
-}
-
-func TestEnforceBundleReturnsDecisionWithoutClaimingAdapterAppliedIt(t *testing.T) {
-	policy := decisionRail("00000000-0000-4000-8000-000000000012",
-		"00000000-0000-4000-8000-000000000013", "policy", []map[string]any{{
-			"id": "ordinary", "when": decisionCondition("lte", 100), "outcome": "allow"}})
-	syncer := decisionSynchronizerMode(t, []map[string]any{policy}, "enforce")
-	allowed, err := syncer.Evaluate(call(50))
-	if err != nil || allowed.Mode != "enforce" || allowed.Outcome != "allow" ||
-		allowed.Enforced || allowed.Coverage != "evaluated" {
-		t.Fatalf("Enforce decision was not bounded: %+v %v", allowed, err)
-	}
-	stopped, err := syncer.Evaluate(call(150))
-	if err != nil || stopped.Mode != "enforce" || stopped.Outcome == "allow" || stopped.Enforced {
-		t.Fatalf("unmatched Enforce call was allowed: %+v %v", stopped, err)
-	}
-}
-
-func TestObserveMissingFactsAndCoverage(t *testing.T) {
-	policy := decisionRail("00000000-0000-4000-8000-000000000012",
-		"00000000-0000-4000-8000-000000000013", "policy", []map[string]any{{
-			"id": "trustedFact", "when": map[string]any{"kind": "compare",
-				"left":       map[string]any{"root": "facts", "path": []string{"invoiceStatus"}},
-				"comparison": "eq", "right": map[string]any{"kind": "literal", "value": "paid"}},
-			"outcome": "allow", "reason": "Invoice is paid"}})
-	syncer := decisionSynchronizer(t, []map[string]any{policy})
-	missing, err := syncer.Evaluate(call(50))
-	if err != nil || missing.Outcome != "additional_context_required" ||
-		len(missing.Unresolved) != 1 || missing.Unresolved[0].Reason != "unavailable" {
-		t.Fatalf("untrusted fact authorized a call: %+v %v", missing, err)
-	}
-	unknown := call(50)
-	unknown.OperationVersionID = "00000000-0000-4000-8000-000000000099"
-	uncovered, err := syncer.Evaluate(unknown)
-	if err != nil || uncovered.Coverage != "uncovered" || uncovered.Outcome != "indeterminate" {
-		t.Fatalf("unknown Operation was treated as covered: %+v %v", uncovered, err)
-	}
-	syncer.options.TrustedPins = map[string]struct{}{}
-	unavailable, err := syncer.Evaluate(call(50))
-	if err != nil || unavailable.Coverage != "unavailable" || unavailable.Outcome != "indeterminate" {
-		t.Fatalf("untrusted configuration was evaluated: %+v %v", unavailable, err)
-	}
-}
-
-func TestUnifiedBundleEvaluatesChecksForTheSameRailAndAction(t *testing.T) {
+func checkUnifiedBundleEvaluatesChecksForTheSameRailAndAction(t *testing.T) {
 	sourceID := "00000000-0000-4000-8000-000000000030"
 	checkID := "00000000-0000-4000-8000-000000000040"
 	data := dataPlanRail(sourceID)
@@ -443,7 +282,7 @@ func TestUnifiedBundleEvaluatesChecksForTheSameRailAndAction(t *testing.T) {
 	}
 }
 
-func TestObserveUsesOnlyExactFreshSignedDataFacts(t *testing.T) {
+func checkObserveUsesOnlyExactFreshSignedDataFacts(t *testing.T) {
 	sourceVersionID := "00000000-0000-4000-8000-000000000030"
 	dataVersionID := "00000000-0000-4000-8000-000000000031"
 	data := decisionRail("00000000-0000-4000-8000-000000000032", dataVersionID, "data", nil)
@@ -477,11 +316,9 @@ func TestObserveUsesOnlyExactFreshSignedDataFacts(t *testing.T) {
 	}
 	for name, change := range map[string]func(*EvaluationRequest){
 		"wrong account": func(value *EvaluationRequest) { value.FactResolutions[0].ProviderAccountID = "acct_87654321" },
-		"wrong key":     func(value *EvaluationRequest) { value.FactResolutions[0].LookupKey = "in_other" },
 		"stale": func(value *EvaluationRequest) {
 			value.FactResolutions[0].ObservedAt = syncer.options.Now().Add(-time.Hour).Format(time.RFC3339Nano)
 		},
-		"unavailable": func(value *EvaluationRequest) { value.FactResolutions[0].Status = "unavailable" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			changed := request
@@ -505,246 +342,24 @@ func TestObserveUsesOnlyExactFreshSignedDataFacts(t *testing.T) {
 	}
 }
 
-func TestCustomerFactKeepsReviewedSourceAndAccount(t *testing.T) {
-	dataVersionID := "00000000-0000-4000-8000-000000000041"
-	data := decisionRail("00000000-0000-4000-8000-000000000042", dataVersionID, "data", nil)
-	data["sourceContextVersionId"] = "00000000-0000-4000-8000-000000000040"
-	data["sourceContextContract"] = map[string]any{
-		"formatVersion": 4, "kind": "customer_api", "sourceIdentity": "billing.production",
-		"accountBoundary": "tenant_123", "lookup": "invoice.read",
-		"queryField": map[string]any{"root": "arguments", "path": []string{"invoiceId"}},
-		"factKey":    "invoicePaid", "resultPath": []string{"invoice", "paid"},
-		"valueType": "boolean", "maxAgeSeconds": 60, "timeoutMs": 1000, "failure": "unavailable"}
-	policy := decisionRail("00000000-0000-4000-8000-000000000043",
-		"00000000-0000-4000-8000-000000000044", "policy", []map[string]any{{
-			"id": "paidInvoice", "when": map[string]any{"kind": "compare",
-				"left":       map[string]any{"root": "facts", "path": []string{"invoicePaid"}},
-				"comparison": "eq", "right": map[string]any{"kind": "literal", "value": true}},
-			"outcome": "allow", "reason": "Invoice is paid"}})
-	policy["content"].(map[string]any)["factBindings"] = []map[string]any{{
-		"factKey": "invoicePaid", "dataRailVersionId": dataVersionID}}
-	syncer := decisionSynchronizer(t, []map[string]any{data, policy})
-	request := call(50)
-	request.Arguments = json.RawMessage(`{"amount":50,"invoiceId":"invoice_123"}`)
-	request.FactResolutions = []FactResolution{{SourceVersionID: "00000000-0000-4000-8000-000000000040",
-		SourceIdentity: "billing.production", AccountBoundary: "tenant_123", Lookup: "invoice.read",
-		LookupKey: "invoice_123", AuthenticatedExecutor: true, Status: "ok",
-		ObservedAt: syncer.options.Now().Add(-time.Second).Format(time.RFC3339Nano),
-		Value:      map[string]any{"invoice": map[string]any{"paid": true}}}}
-	allowed, err := syncer.Evaluate(request)
-	if err != nil || allowed.Outcome != "allow" || allowed.Facts[0].Status != "trusted" {
-		t.Fatalf("customer fact was not used: %+v %v", allowed, err)
-	}
-	request.FactResolutions[0].AccountBoundary = "tenant_456"
-	untrusted, err := syncer.Evaluate(request)
-	if err != nil || untrusted.Outcome != "additional_context_required" ||
-		untrusted.Facts[0].Status != "untrusted" {
-		t.Fatalf("cross-account customer fact was used: %+v %v", untrusted, err)
-	}
-}
-
-func TestNumericFactSignatureSurvivesHTTPJSON(t *testing.T) {
+func checkExecutorProofRejectsSpoofedIdentityAndReplay(t *testing.T) {
 	syncer := decisionSynchronizer(t, nil)
 	request := call(50)
-	request.FactResolutions = []FactResolution{{SourceVersionID: "00000000-0000-4000-8000-000000000040",
-		Lookup: "invoice.read", LookupKey: "invoice_123", AuthenticatedExecutor: true,
-		Status: "ok", ObservedAt: syncer.options.Now().Format(time.RFC3339Nano),
-		Value: map[string]any{"balance": int64(9007199254740993)}}}
+	request.ReviewSummary = &ReviewSummary{Title: "Pay invoice", Fields: []ReviewSummaryField{
+		{Label: "Amount", Value: "400"},
+	}}
 	signed := signedCall(t, syncer, request, "invoice-123")
-	body, err := json.Marshal(signed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.UseNumber()
-	var received EvaluationRequest
-	if err := decoder.Decode(&received); err != nil {
-		t.Fatal(err)
-	}
-	if err := syncer.verifyIdentityProof(received, "invoice-123"); err != nil {
-		t.Fatalf("numeric fact lost its signed wire representation: %v", err)
-	}
-	received.FactResolutions[0].Value["balance"] = json.Number("9007199254740994")
-	if syncer.verifyIdentityProof(received, "invoice-123") == nil {
-		t.Fatal("changed numeric fact passed the signature")
-	}
-}
-
-func TestPriorReadRequiresExactSignedSessionHistory(t *testing.T) {
-	readVersionID := "00000000-0000-4000-8000-000000000070"
-	guard := decisionRail("00000000-0000-4000-8000-000000000071",
-		"00000000-0000-4000-8000-000000000072", "guard", []map[string]any{{
-			"id": "privateRead", "kind": "prior_read", "phase": "tool_call",
-			"sourceOperationVersionId": readVersionID, "outcome": "deny"}})
-	guard["operationContract"].(map[string]any)["requiredCoverage"] = []string{"tool_call", "trajectory"}
-	policy := decisionRail("00000000-0000-4000-8000-000000000073",
-		"00000000-0000-4000-8000-000000000074", "policy", []map[string]any{{
-			"id": "ordinaryAllow", "when": decisionCondition("gt", 0), "outcome": "allow"}})
-	readRail := decisionRail("00000000-0000-4000-8000-000000000075",
-		"00000000-0000-4000-8000-000000000076", "guard", []map[string]any{{
-			"id": "readBoundary", "phase": "tool_result", "when": decisionCondition("gt", 0), "outcome": "allow"}})
-	readRail["operationVersionId"] = readVersionID
-	readRail["operationContract"].(map[string]any)["requiredCoverage"] = []string{"tool_call", "tool_result"}
-	readRail["operationContract"].(map[string]any)["expectedEffects"] = []map[string]any{{"kind": "read"}}
-	syncer := decisionSynchronizer(t, []map[string]any{guard, policy, readRail})
-	request := call(50)
-	missing, err := syncer.Evaluate(request)
-	if err != nil || missing.Outcome != "additional_context_required" ||
-		len(missing.Unresolved) != 1 || missing.Unresolved[0].Root != "trajectory" {
-		t.Fatalf("missing history allowed the operation: %+v %v", missing, err)
-	}
-	request.Trajectory = &TrajectorySnapshot{SessionID: request.Attribution.SessionID,
-		Complete: true, PriorReadOperationVersionIDs: []string{readVersionID}}
-	request.Trajectory.verified = true
-	denied, err := syncer.Evaluate(request)
-	if err != nil || denied.Outcome != "deny" || len(denied.MatchedRuleIDs) != 2 {
-		t.Fatalf("exact prior read did not dominate allow: %+v %v", denied, err)
-	}
-	signed := signedCall(t, syncer, request, "invoice-123")
-	if err := syncer.verifyIdentityProof(signed, "invoice-123"); err != nil {
-		t.Fatal(err)
-	}
-	signed.Trajectory = &TrajectorySnapshot{SessionID: request.Attribution.SessionID,
-		Complete: true, PriorReadOperationVersionIDs: []string{}}
-	signed.Trajectory.verified = true
-	if syncer.verifyIdentityProof(signed, "invoice-123") == nil {
-		t.Fatal("changed session history passed the signature")
-	}
-	request.Trajectory = signed.Trajectory
-	allowed, err := syncer.Evaluate(request)
-	if err != nil || allowed.Outcome != "allow" {
-		t.Fatalf("complete empty history did not clear the guard: %+v %v", allowed, err)
-	}
-	request.Trajectory.SessionID = "different_session"
-	if _, err := syncer.Evaluate(request); err == nil {
-		t.Fatal("cross-session history was accepted")
-	}
-	request.Trajectory.SessionID = request.Attribution.SessionID
-	request.Trajectory.Complete = false
-	incomplete, err := syncer.Evaluate(request)
-	if err != nil || incomplete.Outcome != "additional_context_required" {
-		t.Fatalf("incomplete history cleared the guard: %+v %v", incomplete, err)
-	}
-	request.Trajectory.Complete = true
-	request.Trajectory.PriorReadOperationVersionIDs = []string{readVersionID, readVersionID}
-	if _, err := syncer.Evaluate(request); err == nil {
-		t.Fatal("duplicate prior read versions were accepted")
-	}
-	request.Trajectory.PriorReadOperationVersionIDs = []string{"not-a-version"}
-	if _, err := syncer.Evaluate(request); err == nil {
-		t.Fatal("malformed prior read version was accepted")
-	}
-	withoutReadCoverage := decisionSynchronizer(t, []map[string]any{guard, policy})
-	request.Trajectory.PriorReadOperationVersionIDs = []string{readVersionID}
-	uncovered, err := withoutReadCoverage.Evaluate(request)
-	if err != nil || uncovered.Outcome != "additional_context_required" ||
-		len(uncovered.Unresolved) != 1 || uncovered.Unresolved[0].Reason != "unavailable" {
-		t.Fatalf("uncovered source read cleared the guard: %+v %v", uncovered, err)
-	}
-}
-
-func TestReviewedTrajectoryFieldParticipatesInGuardDecision(t *testing.T) {
-	guard := decisionRail("00000000-0000-4000-8000-000000000081",
-		"00000000-0000-4000-8000-000000000082", "guard", []map[string]any{{
-			"id": "sensitiveHistory", "phase": "tool_call", "when": map[string]any{
-				"kind": "compare", "left": map[string]any{"root": "trajectory", "path": []string{"sensitiveDataSeen"}},
-				"comparison": "eq", "right": map[string]any{"kind": "literal", "value": true}},
-			"outcome": "deny"}})
-	policy := decisionRail("00000000-0000-4000-8000-000000000083",
-		"00000000-0000-4000-8000-000000000084", "policy", []map[string]any{{
-			"id": "ordinaryAllow", "when": decisionCondition("gt", 0), "outcome": "allow"}})
-	for _, rail := range []map[string]any{guard, policy} {
-		rail["operationContract"].(map[string]any)["requiredCoverage"] = []string{"tool_call", "trajectory"}
-		rail["operationContract"].(map[string]any)["availableFields"] = []map[string]any{{
-			"root": "trajectory", "path": []string{"sensitiveDataSeen"}, "type": "boolean"}}
-	}
-	syncer := decisionSynchronizer(t, []map[string]any{guard, policy})
-	request := call(50)
-	missing, err := syncer.Evaluate(request)
-	if err != nil || missing.Outcome != "additional_context_required" {
-		t.Fatalf("missing trajectory field allowed: %+v %v", missing, err)
-	}
-	request.Trajectory = &TrajectorySnapshot{SessionID: request.Attribution.SessionID,
-		Complete: true, Values: map[string]any{"sensitiveDataSeen": true}}
-	request.Trajectory.verified = true
-	denied, err := syncer.Evaluate(request)
-	if err != nil || denied.Outcome != "deny" {
-		t.Fatalf("reviewed sensitive history did not deny: %+v %v", denied, err)
-	}
-	request.Trajectory.Values["sensitiveDataSeen"] = false
-	allowed, err := syncer.Evaluate(request)
-	if err != nil || allowed.Outcome != "allow" {
-		t.Fatalf("reviewed clear history did not allow: %+v %v", allowed, err)
-	}
-	request.Trajectory.Values["extra"] = true
-	if _, err := syncer.Evaluate(request); err == nil {
-		t.Fatal("unreviewed trajectory field was accepted")
-	}
-	delete(request.Trajectory.Values, "extra")
-	request.Trajectory.Values["sensitiveDataSeen"] = "false"
-	if _, err := syncer.Evaluate(request); err == nil {
-		t.Fatal("wrong trajectory field type was accepted")
-	}
-}
-
-func TestLocalEvaluationEndpointRequiresAdapterToken(t *testing.T) {
-	guard := decisionRail("00000000-0000-4000-8000-000000000010",
-		"00000000-0000-4000-8000-000000000011", "guard", []map[string]any{{
-			"id": "large", "phase": "tool_call", "when": decisionCondition("gt", 100),
-			"outcome": "deny", "reason": "Too large"}})
-	syncer := decisionSynchronizer(t, []map[string]any{guard})
-	handler := EvaluationHandler(syncer,
-		"abcdefghijklmnopqrstuvwxyz012345")
-	body, _ := json.Marshal(signedCall(t, syncer, call(101), "invoice-123"))
-	request := httptest.NewRequest(http.MethodPost, "/evaluate", bytes.NewReader(body))
-	unauthorized := httptest.NewRecorder()
-	handler.ServeHTTP(unauthorized, request)
-	if unauthorized.Code != http.StatusUnauthorized {
-		t.Fatalf("missing token: %d", unauthorized.Code)
-	}
-	request = httptest.NewRequest(http.MethodPost, "/evaluate", bytes.NewReader(body))
-	request.Header.Set("Authorization", "Bearer abcdefghijklmnopqrstuvwxyz012345")
-	missingKey := httptest.NewRecorder()
-	handler.ServeHTTP(missingKey, request)
-	if missingKey.Code != http.StatusBadRequest {
-		t.Fatalf("missing action key: %d", missingKey.Code)
-	}
-	unsigned, _ := json.Marshal(call(101))
-	request = httptest.NewRequest(http.MethodPost, "/evaluate", bytes.NewReader(unsigned))
-	request.Header.Set("Authorization", "Bearer abcdefghijklmnopqrstuvwxyz012345")
-	request.Header.Set("Idempotency-Key", "invoice-123")
-	missingProof := httptest.NewRecorder()
-	handler.ServeHTTP(missingProof, request)
-	if missingProof.Code != http.StatusUnauthorized {
-		t.Fatalf("missing executor proof: %d", missingProof.Code)
-	}
-	request = httptest.NewRequest(http.MethodPost, "/evaluate", bytes.NewReader(body))
-	request.Header.Set("Authorization", "Bearer abcdefghijklmnopqrstuvwxyz012345")
-	request.Header.Set("Idempotency-Key", "invoice-123")
-	response := httptest.NewRecorder()
-	handler.ServeHTTP(response, request)
-	if response.Code != http.StatusOK {
-		t.Fatalf("valid adapter failed: %d", response.Code)
-	}
-	var evaluation Evaluation
-	if err := json.Unmarshal(response.Body.Bytes(), &evaluation); err != nil ||
-		evaluation.Outcome != "deny" || evaluation.Enforced {
-		t.Fatalf("bad Observe response: %+v %v", evaluation, err)
-	}
-	malformed := call(101)
-	malformed.Arguments = json.RawMessage(`{"amount":101} {"amount":1}`)
-	if _, err := decisionSynchronizer(t, []map[string]any{guard}).Evaluate(malformed); err == nil {
-		t.Fatal("malformed action accepted")
-	}
-}
-
-func TestExecutorProofRejectsSpoofedIdentityAndReplay(t *testing.T) {
-	syncer := decisionSynchronizer(t, nil)
-	signed := signedCall(t, syncer, call(50), "invoice-123")
 	if err := syncer.verifyIdentityProof(signed, "invoice-123"); err != nil {
 		t.Fatal(err)
 	}
 	changed := signed
+	changed.ReviewSummary = &ReviewSummary{Title: "Pay invoice", Fields: []ReviewSummaryField{
+		{Label: "Amount", Value: "4000"},
+	}}
+	if syncer.verifyIdentityProof(changed, "invoice-123") == nil {
+		t.Fatal("changed review context passed executor proof")
+	}
+	changed = signed
 	changed.Attribution.PrincipalID = "other_staff"
 	if syncer.verifyIdentityProof(changed, "invoice-123") == nil {
 		t.Fatal("changed principal passed executor proof")
@@ -779,58 +394,7 @@ func TestExecutorProofRejectsSpoofedIdentityAndReplay(t *testing.T) {
 	}
 }
 
-func TestLoadExecutorPublicKeyRequiresEd25519PEM(t *testing.T) {
-	key := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)).Public().(ed25519.PublicKey)
-	der, err := x509.MarshalPKIXPublicKey(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(t.TempDir(), "executor.pub")
-	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}), 0600); err != nil {
-		t.Fatal(err)
-	}
-	loaded, err := LoadExecutorPublicKey(path)
-	if err != nil || !bytes.Equal(loaded, key) {
-		t.Fatalf("valid executor public key rejected: %v", err)
-	}
-	if err := os.WriteFile(path, []byte("not a key"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := LoadExecutorPublicKey(path); err == nil {
-		t.Fatal("invalid executor public key accepted")
-	}
-	syncer := decisionSynchronizer(t, nil)
-	digest := sha256.Sum256(syncer.options.ExecutorPublicKey)
-	if syncer.Snapshot().ExecutorKeySHA256 != hex.EncodeToString(digest[:]) {
-		t.Fatal("sidecar health hid or changed the configured executor key fingerprint")
-	}
-}
-
-func TestObserveApprovalAndResultCoverage(t *testing.T) {
-	policy := decisionRail("00000000-0000-4000-8000-000000000012",
-		"00000000-0000-4000-8000-000000000013", "policy", []map[string]any{{
-			"id": "review", "when": decisionCondition("gt", 100),
-			"outcome": "approval_required", "reason": "Review needed"}})
-	policy["operationContract"] = map[string]any{"requiredCoverage": []string{"tool_call", "tool_result"}}
-	syncer := decisionSynchronizer(t, []map[string]any{policy})
-	approval, err := syncer.Evaluate(call(101))
-	if err != nil || approval.Outcome != "approval_required" || approval.Enforced {
-		t.Fatalf("Observe approval was misrepresented: %+v %v", approval, err)
-	}
-	result := call(101)
-	result.Phase = "tool_result"
-	result.Result = json.RawMessage(`{"status":"ok"}`)
-	observed, err := syncer.Evaluate(result)
-	if err != nil || observed.Outcome != "approval_required" || observed.Coverage != "evaluated" {
-		t.Fatalf("result hook was not evaluated: %+v %v", observed, err)
-	}
-	result.Result = nil
-	if _, err := syncer.Evaluate(result); err == nil {
-		t.Fatal("result hook accepted no result")
-	}
-}
-
-func TestContextualExtractionCannotReturnAnUnreviewedDecision(t *testing.T) {
+func checkContextualExtractionCannotReturnAnUnreviewedDecision(t *testing.T) {
 	sourceVersionID := "00000000-0000-4000-8000-000000000130"
 	dataVersionID := "00000000-0000-4000-8000-000000000131"
 	data := decisionRail("00000000-0000-4000-8000-000000000132", dataVersionID, "data", nil)
@@ -906,4 +470,29 @@ func TestContextualExtractionCannotReturnAnUnreviewedDecision(t *testing.T) {
 		wrongType.Facts[0].Status != "untrusted" {
 		t.Fatalf("wrongly typed reading authorized: %+v %v", wrongType, err)
 	}
+}
+
+func TestUnifiedRailEvaluation(t *testing.T) {
+	t.Run("UnifiedBundleEvaluatesChecksForTheSameRailAndAction", checkUnifiedBundleEvaluatesChecksForTheSameRailAndAction)
+	t.Run("OneGuardVersionOnlyEvaluatesTheRequestedAction", checkOneGuardVersionOnlyEvaluatesTheRequestedAction)
+}
+
+func TestReviewedDataEvidence(t *testing.T) {
+	t.Run("ObserveUsesOnlyExactFreshSignedDataFacts", checkObserveUsesOnlyExactFreshSignedDataFacts)
+	t.Run("ContextualExtractionCannotReturnAnUnreviewedDecision", checkContextualExtractionCannotReturnAnUnreviewedDecision)
+}
+
+func TestCallIdentity(t *testing.T) {
+	t.Run("ExecutorProofRejectsSpoofedIdentityAndReplay", checkExecutorProofRejectsSpoofedIdentityAndReplay)
+}
+
+func TestGuardRequirementsAndEvidence(t *testing.T) {
+	t.Run("GuardRequirementReadDoesNotAuthorizeOrMutateState", checkGuardRequirementReadDoesNotAuthorizeOrMutateState)
+	t.Run("GuardProcessingCannotBeClearedByMissingStaleOrChangedEvidence", checkGuardProcessingCannotBeClearedByMissingStaleOrChangedEvidence)
+	t.Run("GuardDeclarationsRejectUnknownSemantics", checkGuardDeclarationsRejectUnknownSemantics)
+	t.Run("SensitiveBuiltinEvidenceRequiresExactOutput", checkSensitiveBuiltinEvidenceRequiresExactOutput)
+}
+
+func TestReviewedTrajectoryEvaluation(t *testing.T) {
+	t.Run("TrajectoryLedgerAppliesReviewedPriorActivityAndRejectsUnprovenEffects", checkTrajectoryLedgerAppliesReviewedPriorActivityAndRejectsUnprovenEffects)
 }

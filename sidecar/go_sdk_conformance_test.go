@@ -90,20 +90,19 @@ func TestSharedCanonicalInputCorpus(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, item := range corpus.Cases {
-		t.Run(item.Name, func(t *testing.T) {
-			actual, err := observeInputBytes(EvaluationRequest{Phase: item.Phase, Arguments: item.Arguments,
-				Result: item.Result, FactResolutions: item.FactResolutions, Trajectory: item.Trajectory, GuardEvidence: item.GuardEvidence})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if string(actual) != item.CanonicalInput {
-				t.Fatalf("canonical mismatch: %s", actual)
-			}
-		})
+		actual, err := observeInputBytes(EvaluationRequest{Phase: item.Phase, Arguments: item.Arguments,
+			Result: item.Result, FactResolutions: item.FactResolutions, Trajectory: item.Trajectory, GuardEvidence: item.GuardEvidence})
+		if err != nil {
+			t.Errorf("%s: %v", item.Name, err)
+			continue
+		}
+		if string(actual) != item.CanonicalInput {
+			t.Errorf("%s: canonical mismatch: %s", item.Name, actual)
+		}
 	}
 }
 
-func TestGuardDeclarationsRejectUnknownSemantics(t *testing.T) {
+func checkGuardDeclarationsRejectUnknownSemantics(t *testing.T) {
 	for _, raw := range []string{
 		`{"kind":"sanitize","handlerId":"redact","handlerVersion":"a","target":{"root":"arguments","path":["text"]},"optional":true}`,
 		`{"kind":"sanitize","handlerId":"redact","handlerVersion":"a","target":{"root":"arguments","path":["text"],"wholeObject":true}}`,

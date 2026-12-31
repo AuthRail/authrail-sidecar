@@ -56,6 +56,10 @@ go build -o authrail-sidecar ./cmd/authrail-sidecar
 go test ./...
 ```
 
+The server integration suite runs connected SDK journeys against a real
+Sidecar and disposable PostgreSQL. The Go suite covers persistence and retry
+of offline reports across a Sidecar restart.
+
 [Operations](OPERATIONS.md) covers key rotation, logs, readiness and reporting gaps. [Protocol](PROTOCOL.md) describes SDK requests and the separate hosted evaluator used by the AuthRail API. [Contributing](CONTRIBUTING.md) and [Releasing](RELEASING.md) cover development and packaging.
 
 ## Unified Rails compatibility

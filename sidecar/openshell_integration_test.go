@@ -92,6 +92,8 @@ func TestOpenShellProtectedExecutorWithNodeAndRealSidecar(t *testing.T) {
 		w.WriteHeader(204)
 	})
 	mux.Handle("/evaluate", EvaluationHandler(syncer, token))
+	mux.Handle("/guard-requirements", GuardRequirementsHandler(syncer, token))
+	mux.Handle("/data-requirements", DataRequirementsHandler(syncer, token))
 	mux.Handle("/execution-receipts", ExecutionReceiptHandler(syncer, token))
 	local := httptest.NewServer(mux)
 	defer local.Close()

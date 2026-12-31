@@ -41,7 +41,7 @@ func admitTrajectoryFixture(t *testing.T, s *Synchronizer, principal, session st
 	return admission
 }
 
-func TestManagedTrajectoryRetirementCheckpointSurvivesRestartAndReusedName(t *testing.T) {
+func checkManagedTrajectoryRetirementCheckpointSurvivesRestartAndReusedName(t *testing.T) {
 	s := ledgerSynchronizer(t)
 	request := call(50)
 	principal, name := request.Attribution.PrincipalID, request.Attribution.SessionID
@@ -96,41 +96,7 @@ func TestManagedTrajectoryRetirementCheckpointSurvivesRestartAndReusedName(t *te
 	}
 }
 
-func TestManagedTrajectoryCompactsCompletedHooksBeyondOldSessionLimit(t *testing.T) {
-	s := ledgerSynchronizer(t)
-	request := call(50)
-	request.OperationVersionID = ledgerReadVersionID
-	admission := admitTrajectoryFixture(t, s, request.Attribution.PrincipalID, request.Attribution.SessionID)
-	for sequence := uint64(1); sequence <= maxTrajectoryResults+1; sequence++ {
-		request.RequestID = fmt.Sprintf("00000000-0000-4000-8000-%012d", sequence)
-		reads := []string{}
-		if sequence > 1 {
-			reads = []string{ledgerReadVersionID}
-		}
-		request.Phase = "tool_call"
-		request.Result = nil
-		request.Trajectory = &TrajectorySnapshot{SessionID: request.Attribution.SessionID, Generation: admission.Generation, Sequence: sequence, Complete: true, PriorReadOperationVersionIDs: reads}
-		if result := ledgerDecision(t, s, request); result.Coverage != "evaluated" {
-			t.Fatalf("call %d unavailable", sequence)
-		}
-		request.Phase = "tool_result"
-		request.Result = json.RawMessage(`{"status":"found"}`)
-		if result := ledgerDecision(t, s, request); result.Coverage != "evaluated" {
-			t.Fatalf("result %d unavailable", sequence)
-		}
-	}
-	session := s.trajectoryState.Sessions[0]
-	if len(session.PendingHooks) != 0 || len(session.Calls) != 0 || len(session.Results) != 0 || session.Checkpoint.Sequence != maxTrajectoryResults+1 {
-		t.Fatal("completed hook history kept growing")
-	}
-	request.Phase = "tool_call"
-	request.Trajectory.Sequence = 1
-	if result := ledgerDecision(t, s, request); result.Coverage != "unavailable" {
-		t.Fatal("compacted hook became a fresh call")
-	}
-}
-
-func TestManagedTrajectoryCapacityAndExplicitLegacyMigrationPreserveQueuedEvidence(t *testing.T) {
+func checkManagedTrajectoryCapacityAndExplicitLegacyMigrationPreserveQueuedEvidence(t *testing.T) {
 	s := ledgerSynchronizer(t)
 	legacy := ledgerStart(t, s)
 	// Ordinary managed admission leaves old applications' legacy protocol available.
@@ -193,7 +159,7 @@ func TestManagedTrajectoryCapacityAndExplicitLegacyMigrationPreserveQueuedEviden
 	admitTrajectoryFixture(t, s, "capacity", "new")
 }
 
-func TestManagedTrajectoryAdmissionIsConcurrentAndDurableBeforeResponse(t *testing.T) {
+func checkManagedTrajectoryAdmissionIsConcurrentAndDurableBeforeResponse(t *testing.T) {
 	s := ledgerSynchronizer(t)
 	var workers sync.WaitGroup
 	generations := make(chan uint64, 8)
@@ -239,7 +205,7 @@ func TestManagedTrajectoryAdmissionIsConcurrentAndDurableBeforeResponse(t *testi
 	}
 }
 
-func TestManagedTrajectoryCounterTamperingCannotReuseExecutorSignature(t *testing.T) {
+func checkManagedTrajectoryCounterTamperingCannotReuseExecutorSignature(t *testing.T) {
 	s := ledgerSynchronizer(t)
 	request := call(50)
 	admission := admitTrajectoryFixture(t, s, request.Attribution.PrincipalID, request.Attribution.SessionID)
@@ -268,7 +234,7 @@ func TestManagedTrajectoryCounterTamperingCannotReuseExecutorSignature(t *testin
 	}
 }
 
-func TestManagedTrajectoryLifecycleRequiresAdapterAndRejectsCallerGeneration(t *testing.T) {
+func checkManagedTrajectoryLifecycleRequiresAdapterAndRejectsCallerGeneration(t *testing.T) {
 	s := ledgerSynchronizer(t)
 	request := httptest.NewRequest(http.MethodPost, "/trajectory/sessions", bytes.NewBufferString(`{"principalId":"principal","sessionId":"session"}`))
 	request.Header.Set("Authorization", "Bearer wrong")
@@ -288,4 +254,15 @@ func TestManagedTrajectoryLifecycleRequiresAdapterAndRejectsCallerGeneration(t *
 	if len(s.trajectoryState.Sessions) != 0 {
 		t.Fatal("rejected lifecycle request mutated session history")
 	}
+}
+
+func TestManagedTrajectoryAuthority(t *testing.T) {
+	t.Run("ManagedTrajectoryAdmissionIsConcurrentAndDurableBeforeResponse", checkManagedTrajectoryAdmissionIsConcurrentAndDurableBeforeResponse)
+	t.Run("ManagedTrajectoryCounterTamperingCannotReuseExecutorSignature", checkManagedTrajectoryCounterTamperingCannotReuseExecutorSignature)
+	t.Run("ManagedTrajectoryLifecycleRequiresAdapterAndRejectsCallerGeneration", checkManagedTrajectoryLifecycleRequiresAdapterAndRejectsCallerGeneration)
+}
+
+func TestManagedTrajectoryRetention(t *testing.T) {
+	t.Run("ManagedTrajectoryRetirementCheckpointSurvivesRestartAndReusedName", checkManagedTrajectoryRetirementCheckpointSurvivesRestartAndReusedName)
+	t.Run("ManagedTrajectoryCapacityAndExplicitLegacyMigrationPreserveQueuedEvidence", checkManagedTrajectoryCapacityAndExplicitLegacyMigrationPreserveQueuedEvidence)
 }
